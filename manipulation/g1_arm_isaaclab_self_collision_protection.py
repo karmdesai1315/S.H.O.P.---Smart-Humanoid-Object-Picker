@@ -209,10 +209,13 @@ class G1LeftArmController:
         if self._pickup_world.shape != (3,) or not bool(torch.isfinite(self._pickup_world).all()):
             self.reset()
             raise ValueError("Pickup requires a finite world XYZ point")
+        # grasp a bit above the banana's centre so the palm stops on top of it and the fingers close around it
+        self._pickup_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, 0.025))
         yaw = self._pickup_world.new_tensor(facing_yaw)
         self._grasp_quat = quat_from_euler_xyz(yaw.new_tensor(torch.pi / 2), yaw.new_zeros(()), yaw)
         self._grasp_offset = self._pickup_world.new_tensor((0.185, -0.025, 0.0))
-        self._approach_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, 0.07))
+        # come in higher (was 0.07) so the hand drops straight down onto the banana instead of sweeping into it
+        self._approach_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, 0.12))
         self._lift_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, self.cfg.lift_m))
         # Start with a JOINT-space PRE_GRASP waypoint. The camera-based
         # approach interpolation begins only after that waypoint is reached.
@@ -253,6 +256,9 @@ class G1LeftArmController:
         offset = jacobians.shape[-1] - self.robot.num_joints
         body_offset = len(self.robot.body_names) - jacobians.shape[1]
         row = body_id - body_offset
+        if row < 0:
+            # fixed base: the root (pelvis) is locked, so the arm joints don't move it
+            return jacobians.new_zeros((3, 7))
         if offset not in (0, 6) or body_offset not in (0, 1) or not 0 <= row < jacobians.shape[1]:
             raise RuntimeError(f"Unsupported Jacobian layout for body {body_id}: {tuple(jacobians.shape)}")
         cols = [j + offset for j in self.joint_ids]
@@ -385,7 +391,10 @@ class G1LeftArmController:
                     dq = dq + (direction / direction_norm) * (
                         self.cfg.max_speed_rad_s * dt * self.cfg.avoidance_share * strength
                     )
-        desired = self._clip(self.arm_q() + dq.clamp(-0.15, 0.15))
+        desired = self._last_command + 0.2 * dq.clamp(-0.15, 0.15)
+        q = self.arm_q()
+        # build on the last command so gravity can't pull it down; cap at 0.15 rad past the real arm so it can't shove
+        desired = self._clip(torch.maximum(q - 0.15, torch.minimum(q + 0.15, desired)))
         max_delta = self.cfg.max_speed_rad_s * dt
         cmd = self._clip(self._last_command + (desired - self._last_command).clamp(-max_delta, max_delta))
         return cmd, pos_error.norm().item(), rot_error.norm().item()

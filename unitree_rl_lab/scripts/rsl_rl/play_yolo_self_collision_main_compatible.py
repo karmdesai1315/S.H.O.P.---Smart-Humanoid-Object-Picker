@@ -161,7 +161,8 @@ class BananaPickup:
             r"left_(shoulder|elbow|wrist).*|L_.*"
         )
         self.arm = G1LeftArmController(
-            self.robot, config=ArmConfig(max_speed_rad_s=0.40, reach_tolerance_m=0.022, lift_m=0.09)
+            self.robot, config=ArmConfig(max_speed_rad_s=0.40, reach_tolerance_m=0.022, lift_m=0.09,
+                                         torso_radius_m=0.07)
         )
         self.finger_ids = [self.robot.joint_names.index(name) for name in INSPIRE_LEFT_GRASP]
         self.closed = self.robot.data.joint_pos.new_tensor(list(INSPIRE_LEFT_GRASP.values())).unsqueeze(0)

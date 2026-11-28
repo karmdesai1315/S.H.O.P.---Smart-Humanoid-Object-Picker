@@ -20,13 +20,14 @@ ARM_NAMES = (
     "wrist_roll", "wrist_pitch", "wrist_yaw",
 )
 # Original motor indices 15..21 are NOT Isaac Lab joint indices.
-PRE_GRASP = torch.tensor([-0.25, 0.0, 0.0, 0.10, 0.0, -0.05, 0.0])
+PRE_GRASP = torch.tensor([0.50, 0.0, 0.0, -0.70, 0.0, -0.05, 0.0])
 REACH_REFERENCE = torch.tensor([-0.75, 0.20, 0.0, 0.35, 0.0, 0.10, 0.0])
 
 
 class Phase(str, Enum):
     IDLE = "IDLE"
     PRE_GRASP = "PRE_GRASP"
+    APPROACH = "APPROACH"
     REACH = "REACH"
     CLOSE = "CLOSE"
     LIFT = "LIFT"
@@ -200,8 +201,17 @@ class G1LeftArmController:
         self._grasp_offset = self._pickup_world.new_tensor((0.185, -0.025, 0.0))
         self._approach_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, 0.07))
         self._lift_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, self.cfg.lift_m))
+        # Start with a JOINT-space PRE_GRASP waypoint. The camera-based
+        # approach interpolation begins only after that waypoint is reached.
+        pre = PRE_GRASP.to(device=self.device, dtype=self.dtype)
+        low, high = self._limits()
+        if not bool(((pre >= low) & (pre <= high)).all()):
+            self.reset()
+            raise ValueError("PRE_GRASP is outside Isaac Lab joint limits")
         self._phase_xyz_w, start_quat = self.grasp_pose_w()
-        self._start_grasp_quat = torch.where((start_quat * self._grasp_quat).sum() < 0, -start_quat, start_quat)
+        self._start_grasp_quat = torch.where(
+            (start_quat * self._grasp_quat).sum() < 0, -start_quat, start_quat
+        )
         self.tracking_error = None
 
     def grasp_pose_w(self):
@@ -256,8 +266,30 @@ class G1LeftArmController:
         self.elapsed += dt
         if self.elapsed > self.cfg.stage_timeout_s:
             return self.joint_ids, self._fail(f"Pickup timeout in {self.phase.value}"), self.phase
+
+        # First move the arm to the manually tuned shelf-clearance pose.
+        # Do not treat APPROACH (a Cartesian IK waypoint) as PRE_GRASP.
+        if self.phase == Phase.PRE_GRASP:
+            pre = PRE_GRASP.to(device=self.device, dtype=self.dtype)
+            cmd = self._smooth_command(pre, self.cfg.pregrasp_duration_s, dt)
+            if not bool(torch.isfinite(cmd).all()):
+                return self.joint_ids, self._fail("Non-finite PRE_GRASP command"), self.phase
+            self._last_command = cmd.clone()
+            reached = bool(((self.arm_q() - pre).abs() < self.cfg.joint_tolerance_rad).all())
+            reached = reached and self.elapsed >= self.cfg.pregrasp_duration_s
+            self.stable = self.stable + dt if reached else 0.0
+            if self.stable >= self.cfg.settle_s:
+                # Rebase world-space interpolation at the actual grasp pose.
+                self._phase_xyz_w, current_quat = self.grasp_pose_w()
+                self._start_grasp_quat = torch.where(
+                    (current_quat * self._grasp_quat).sum() < 0,
+                    -current_quat, current_quat
+                )
+                self._enter(Phase.APPROACH)
+            return self.joint_ids, cmd, self.phase
+
         goal, duration, next_phase = {
-            Phase.PRE_GRASP: (self._approach_world, 3.0, Phase.REACH),
+            Phase.APPROACH: (self._approach_world, 3.0, Phase.REACH),
             Phase.REACH: (self._pickup_world, 1.5, Phase.CLOSE),
             Phase.CLOSE: (self._pickup_world, 1.25, Phase.LIFT),
             Phase.LIFT: (self._lift_world, 2.0, Phase.DONE),
@@ -266,7 +298,7 @@ class G1LeftArmController:
         blend = u * u * (3.0 - 2.0 * u)
         xyz = torch.lerp(self._phase_xyz_w, goal, blend)
         goal_quat = self._grasp_quat
-        if self.phase == Phase.PRE_GRASP:
+        if self.phase == Phase.APPROACH:
             goal_quat = torch.lerp(self._start_grasp_quat, goal_quat, blend)
             goal_quat = goal_quat / goal_quat.norm()
         cmd, position_error, rotation_error = self._pickup_ik(xyz, goal_quat, dt)

@@ -14,6 +14,58 @@ from isaaclab.sensors import ContactSensor
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
+
+def target_distance_debug(env: ManagerBasedRLEnv, command_name: str = "base_velocity") -> torch.Tensor:
+    """Update target and yaw metrics each step without contributing reward.
+
+    CommandManager reports them under Metrics/base_velocity/ at reset.
+    """
+    command = env.command_manager.get_term(command_name)
+    command.update_target_metrics()
+    return torch.zeros_like(command.metrics["target_distance"])
+
+
+def target_distance_reward(env: ManagerBasedRLEnv, beta: float, command_name: str = "base_velocity") -> torch.Tensor:
+    """Reward proximity, with a flat reward inside the target zone."""
+    command = env.command_manager.get_term(command_name)
+    distance = command.target_distance.clamp_min(command.cfg.stop_distance)
+    distance = torch.where(command.holding, command.cfg.stop_distance, distance)
+    return torch.exp(-beta * distance.square())
+
+
+def target_stop_reward(env: ManagerBasedRLEnv, std: float, command_name: str = "base_velocity") -> torch.Tensor:
+    """Reward low XY speed inside the target zone while allowing rotation."""
+    command = env.command_manager.get_term(command_name)
+    velocity_w = command.robot.data.root_lin_vel_w[:, :2]
+    yaw = command._root_yaw(slice(None))
+    velocity_b = command._error_in_yaw_frame(velocity_w, yaw)
+    correction = command.command[:, :2] * command.holding.unsqueeze(-1)
+    speed_error_squared = (velocity_b - correction).square().sum(dim=-1)
+    inside = (command.target_distance <= command.cfg.stop_distance) | command.holding
+    return torch.exp(-speed_error_squared / std**2) * inside
+
+def target_heading_reward(env: ManagerBasedRLEnv, std: float = 0.5, command_name: str = "base_velocity") -> torch.Tensor:
+    """Reward facing the target, inside the stop zone only (where the robot should turn on the spot)."""
+    command = env.command_manager.get_term(command_name)
+    error_w = command.target_pos_w - command.robot.data.root_pos_w[:, :2]
+    distance = torch.linalg.vector_norm(error_w, dim=-1)
+    bearing = torch.atan2(error_w[:, 1], error_w[:, 0])
+    bearing = torch.where(command.holding, command.hold_yaw_w, bearing)
+    yaw = command._root_yaw(slice(None))
+    yaw_error = (bearing - yaw + torch.pi) % (2.0 * torch.pi) - torch.pi
+    # ignore targets right under the robot, where the direction is meaningless
+    inside = ((distance <= command.cfg.stop_distance) & (distance > 0.1)) | command.holding
+    return torch.exp(-yaw_error.square() / std**2) * inside
+    
+def pickup_base_drift(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Penalize base speed and XY displacement from the point where pickup started."""
+    command = env.command_manager.get_term("base_velocity")
+    robot = command.robot
+    drift = (robot.data.root_pos_w[:, :2] - command.hold_xy_w).square().sum(dim=-1)
+    speed = robot.data.root_lin_vel_w[:, :2].square().sum(dim=-1)
+    return (speed + 4.0 * drift) * command.holding
+
+
 """
 Joint penalties.
 """
@@ -178,6 +230,7 @@ def feet_gait(
     sensor_cfg: SceneEntityCfg,
     threshold: float = 0.5,
     command_name=None,
+    use_target_distance: bool = False,
 ) -> torch.Tensor:
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
     is_contact = contact_sensor.data.current_contact_time[:, sensor_cfg.body_ids] > 0
@@ -196,7 +249,13 @@ def feet_gait(
 
     if command_name is not None:
         cmd_norm = torch.norm(env.command_manager.get_command(command_name), dim=1)
-        reward *= cmd_norm > 0.1
+        moving = cmd_norm > 0.1
+        if use_target_distance:
+            command = env.command_manager.get_term(command_name)
+            moving |= command.target_distance > command.cfg.stop_distance
+            # Pose correction during pickup does not require a walking gait.
+            moving &= ~command.holding
+        reward *= moving
     return reward
 
 

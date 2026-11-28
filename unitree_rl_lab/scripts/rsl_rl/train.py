@@ -23,6 +23,8 @@ for task_spec in gym.registry.values():
         tasks.append(task_spec.id)
 
 import argparse
+import json
+import math
 
 import argcomplete
 
@@ -40,6 +42,10 @@ parser.add_argument("--num_envs", type=int, default=None, help="Number of enviro
 parser.add_argument("--task", type=str, default=None, choices=tasks, help="Name of the task.")
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
+parser.add_argument("--pickup_balance", action="store_true", help="Fine-tune G1 balance during a recorded reach and lift.")
+parser.add_argument("--pickup_trace", type=pathlib.Path, help="Successful fixed-base pickup trace from play_yolo.py.")
+parser.add_argument("--pickup_drift_weight", type=float, default=-0.5, help="Pickup-only drift penalty weight.")
+parser.add_argument("--inspire_urdf", help="Path to the G1 Inspire DFQ URDF for balance fine-tuning.")
 parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
@@ -49,6 +55,13 @@ cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 argcomplete.autocomplete(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.pickup_balance:
+    if args_cli.task != "Unitree-G1-29dof-Velocity" or not args_cli.checkpoint or not args_cli.pickup_trace:
+        parser.error("--pickup_balance requires the G1 velocity task, --checkpoint, and --pickup_trace")
+    if not math.isfinite(args_cli.pickup_drift_weight) or args_cli.pickup_drift_weight >= 0:
+        parser.error("--pickup_drift_weight must be finite and negative")
+elif args_cli.pickup_trace:
+    parser.error("--pickup_trace requires --pickup_balance")
 
 # always enable cameras to record video
 if args_cli.video:
@@ -103,6 +116,7 @@ from isaaclab.envs import (
     multi_agent_to_single_agent,
 )
 from isaaclab.utils.dict import print_dict
+from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.io import dump_yaml
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper
 from isaaclab_tasks.utils import get_checkpoint_path
@@ -115,6 +129,24 @@ torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.backends.cudnn.deterministic = False
 torch.backends.cudnn.benchmark = False
+
+
+def load_pickup_trace(path):
+    with path.open(encoding="utf-8") as file:
+        trace = json.load(file)
+    try:
+        dt = float(trace["dt"])
+        samples = torch.as_tensor(trace["samples"], dtype=torch.float32)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Invalid pickup trace: {path}") from error
+    if (
+        not math.isfinite(dt) or dt <= 0
+        or samples.ndim != 2 or samples.shape[0] < 2 or samples.shape[1] != 8
+        or not torch.isfinite(samples).all()
+        or not ((samples[:, 7] >= 0) & (samples[:, 7] <= 1)).all()
+    ):
+        raise ValueError(f"Pickup trace needs a positive timestep and finite rows of 7 arm targets plus finger closure: {path}")
+    return {"dt": dt, "samples": samples.tolist()}
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
@@ -154,16 +186,23 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         log_dir += f"_{agent_cfg.run_name}"
     log_dir = os.path.join(log_root_path, log_dir)
 
+    if args_cli.pickup_balance:
+        resume_path = retrieve_file_path(args_cli.checkpoint)
+        env_cfg.enable_inspire(
+            args_cli.inspire_urdf,
+            resume_path,
+            balance_trace=load_pickup_trace(args_cli.pickup_trace),
+            drift_weight=args_cli.pickup_drift_weight,
+        )
+    elif agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
-
-    # save resume path before creating a new log_dir
-    if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
-        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
     # wrap for video recording
     if args_cli.video:
@@ -185,7 +224,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
-    if agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+    if args_cli.pickup_balance or agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner.load(resume_path)
@@ -193,7 +232,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-    export_deploy_cfg(env.unwrapped, log_dir)
+    if not args_cli.pickup_balance:
+        export_deploy_cfg(env.unwrapped, log_dir)
     # copy the environment configuration file to the log directory
     shutil.copy(
         inspect.getfile(env_cfg.__class__),

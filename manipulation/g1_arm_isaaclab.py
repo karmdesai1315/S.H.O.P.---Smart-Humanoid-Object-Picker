@@ -2,7 +2,7 @@
 
 SIMULATION ONLY. This module does NOT step the simulator, alter other joints,
 apply torques, or command hardware. The host supplies an Articulation, timestep,
-and a target wrist XYZ expressed in torso_link coordinates (meters).
+and either a torso-frame wrist point or a world-frame grasp point (meters).
 
 The returned joint-position targets must be merged with the host's existing
 whole-body command. Host owns locomotion, actuator gains, collision monitoring,
@@ -20,14 +20,16 @@ ARM_NAMES = (
     "wrist_roll", "wrist_pitch", "wrist_yaw",
 )
 # Original motor indices 15..21 are NOT Isaac Lab joint indices.
-PRE_GRASP = torch.tensor([-0.25, 0.0, 0.0, 0.10, 0.0, -0.05, 0.0])
+PRE_GRASP = torch.tensor([0.50, 0.0, 0.0, -0.70, 0.0, -0.05, 0.0])
 REACH_REFERENCE = torch.tensor([-0.75, 0.20, 0.0, 0.35, 0.0, 0.10, 0.0])
 
 
 class Phase(str, Enum):
     IDLE = "IDLE"
     PRE_GRASP = "PRE_GRASP"
+    APPROACH = "APPROACH"
     REACH = "REACH"
+    CLOSE = "CLOSE"
     LIFT = "LIFT"
     RETRACT = "RETRACT"
     RETURN_PRE_GRASP = "RETURN_PRE_GRASP"
@@ -44,6 +46,7 @@ class ArmConfig:
     reach_tolerance_m: float = 0.010
     joint_tolerance_rad: float = 0.09
     lift_m: float = 0.05
+    carry_retract_m: float = 0.13
     retract_m: float = 0.10
     settle_s: float = 0.3
     stage_timeout_s: float = 12.0
@@ -80,6 +83,8 @@ class G1LeftArmController:
         self._reach_xyz = None
         self._target_xyz = None
         self._failure_reason = None
+        self._pickup_world = None
+        self.tracking_error = None
 
     def _find_arm_joints(self):
         names = list(self.robot.joint_names)
@@ -118,13 +123,11 @@ class G1LeftArmController:
         return _rotation_inverse(torso_q, wrist_p - torso_p)
 
     def _jacobian_torso(self):
-        # PhysX view: fixed base (N, B, 6, J), floating base
-        # (N, B-1, 6, J+6). For floating base, root body is omitted.
         jac = self.robot.root_physx_view.get_jacobians()
         offset = jac.shape[-1] - self.robot.num_joints
         if offset not in (0, 6):
             raise RuntimeError(f"Unexpected PhysX Jacobian joint offset {offset}")
-        body_offset = 1 if offset == 6 else 0
+        body_offset = len(self.robot.body_names) - jac.shape[1]
         wrist_row = self.wrist_id - body_offset
         torso_row = self.torso_id - body_offset
         if wrist_row < 0 or wrist_row >= jac.shape[1]:
@@ -174,10 +177,149 @@ class G1LeftArmController:
         if xyz.shape != (3,) or not bool(torch.isfinite(xyz).all()):
             raise ValueError("reach_xyz_torso must be 3 finite coordinates in meters")
         self._reach_xyz = xyz.clone()
+        self._pickup_world = None
         self._home = self.arm_q()
         self._last_command = self._home.clone()
         self._failure_reason = None
         self._enter(Phase.PRE_GRASP)
+
+    def reset(self):
+        """Release pickup state after the host resets the environment."""
+        self._pickup_world = None
+        self._enter(Phase.IDLE)
+
+    def start_pickup(self, target_xyz_w, facing_yaw, carry_direction_w=None):
+        """Approach a shelf object with the Inspire grasp center in world coordinates."""
+        from isaaclab.utils.math import quat_from_euler_xyz
+
+        self.start([0.0, 0.0, 0.0])
+        self._pickup_world = target_xyz_w.to(device=self.device, dtype=self.dtype).clone()
+        if self._pickup_world.shape != (3,) or not bool(torch.isfinite(self._pickup_world).all()):
+            self.reset()
+            raise ValueError("Pickup requires a finite world XYZ point")
+        yaw = self._pickup_world.new_tensor(facing_yaw)
+        self._grasp_quat = quat_from_euler_xyz(yaw.new_tensor(torch.pi / 2), yaw.new_zeros(()), yaw)
+        self._grasp_offset = self._pickup_world.new_tensor((0.185, -0.025, 0.0))
+        self._approach_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, 0.07))
+        self._lift_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, self.cfg.lift_m))
+        self._carry_world = None
+        if carry_direction_w is not None:
+            self._carry_world = self._lift_world + self.cfg.carry_retract_m * carry_direction_w
+        # Start with a JOINT-space PRE_GRASP waypoint. The camera-based
+        # approach interpolation begins only after that waypoint is reached.
+        pre = PRE_GRASP.to(device=self.device, dtype=self.dtype)
+        low, high = self._limits()
+        if not bool(((pre >= low) & (pre <= high)).all()):
+            self.reset()
+            raise ValueError("PRE_GRASP is outside Isaac Lab joint limits")
+        self._phase_xyz_w, start_quat = self.grasp_pose_w()
+        self._start_grasp_quat = torch.where(
+            (start_quat * self._grasp_quat).sum() < 0, -start_quat, start_quat
+        )
+        self.tracking_error = None
+
+    def grasp_pose_w(self):
+        """Position of the Inspire grasp center and orientation of the wrist link."""
+        from isaaclab.utils.math import quat_apply
+
+        data = self.robot.data
+        pos = data.body_link_pos_w[self.env_id, self.wrist_id]
+        quat = data.body_link_quat_w[self.env_id, self.wrist_id]
+        return pos + quat_apply(quat.unsqueeze(0), self._grasp_offset.unsqueeze(0))[0], quat
+
+    @property
+    def finger_closure(self):
+        if self.phase == Phase.CLOSE:
+            return min(1.0, self.elapsed / 1.0)
+        return float(self.phase in (Phase.LIFT, Phase.RETRACT, Phase.DONE))
+
+    def _pickup_ik(self, xyz, goal_quat, dt):
+        from isaaclab.utils.math import compute_pose_error
+
+        point, quat = self.grasp_pose_w()
+        pos_error, rot_error = compute_pose_error(
+            point.unsqueeze(0), quat.unsqueeze(0), xyz.unsqueeze(0), goal_quat.unsqueeze(0),
+            rot_error_type="axis_angle",
+        )
+        jacobians = self.robot.root_physx_view.get_jacobians()
+        col_offset = jacobians.shape[-1] - self.robot.num_joints
+        # Fixed-base PhysX Jacobians omit the root body.
+        body_offset = len(self.robot.body_names) - jacobians.shape[1]
+        row = self.wrist_id - body_offset
+        if body_offset not in (0, 1) or col_offset not in (0, 6) or not 0 <= row < jacobians.shape[1]:
+            raise RuntimeError(f"Unexpected wrist Jacobian layout {tuple(jacobians.shape)}")
+        columns = [index + col_offset for index in self.joint_ids]
+        jacobian = jacobians[self.env_id, row, :, :][:, columns]
+        # PhysX returns a COM-referenced Jacobian. Shift it to the grasp center.
+        lever = point - self.robot.data.body_com_pos_w[self.env_id, self.wrist_id]
+        angular = jacobian[3:, :]
+        linear = jacobian[:3, :] + torch.cross(angular.T, lever.expand(7, -1), dim=-1).T
+        orientation_weight = 0.18
+        task_jacobian = torch.cat((linear, orientation_weight * angular), dim=0)
+        error = torch.cat((pos_error[0], orientation_weight * rot_error[0]))
+        damping = (self.cfg.damping ** 2) * torch.eye(6, device=self.device, dtype=self.dtype)
+        dq = task_jacobian.T @ torch.linalg.solve(task_jacobian @ task_jacobian.T + damping, error)
+        desired = self._clip(self.arm_q() + dq.clamp(-0.15, 0.15))
+        max_delta = self.cfg.max_speed_rad_s * dt
+        cmd = self._clip(self._last_command + (desired - self._last_command).clamp(-max_delta, max_delta))
+        return cmd, pos_error.norm().item(), rot_error.norm().item()
+
+    def _step_pickup(self, dt):
+        if self.phase in (Phase.DONE, Phase.FAILED):
+            return self.joint_ids, self._last_command, self.phase
+        self.elapsed += dt
+        if self.elapsed > self.cfg.stage_timeout_s:
+            return self.joint_ids, self._fail(f"Pickup timeout in {self.phase.value}"), self.phase
+
+        # First move the arm to the manually tuned shelf-clearance pose.
+        # Do not treat APPROACH (a Cartesian IK waypoint) as PRE_GRASP.
+        if self.phase == Phase.PRE_GRASP:
+            pre = PRE_GRASP.to(device=self.device, dtype=self.dtype)
+            cmd = self._smooth_command(pre, self.cfg.pregrasp_duration_s, dt)
+            if not bool(torch.isfinite(cmd).all()):
+                return self.joint_ids, self._fail("Non-finite PRE_GRASP command"), self.phase
+            self._last_command = cmd.clone()
+            reached = bool(((self.arm_q() - pre).abs() < self.cfg.joint_tolerance_rad).all())
+            reached = reached and self.elapsed >= self.cfg.pregrasp_duration_s
+            self.stable = self.stable + dt if reached else 0.0
+            if self.stable >= self.cfg.settle_s:
+                # Rebase world-space interpolation at the actual grasp pose.
+                self._phase_xyz_w, current_quat = self.grasp_pose_w()
+                self._start_grasp_quat = torch.where(
+                    (current_quat * self._grasp_quat).sum() < 0,
+                    -current_quat, current_quat
+                )
+                self._enter(Phase.APPROACH)
+            return self.joint_ids, cmd, self.phase
+
+        goal, duration, next_phase = {
+            Phase.APPROACH: (self._approach_world, 3.0, Phase.REACH),
+            Phase.REACH: (self._pickup_world, 1.5, Phase.CLOSE),
+            Phase.CLOSE: (self._pickup_world, 1.25, Phase.LIFT),
+            Phase.LIFT: (self._lift_world, 2.0, Phase.DONE if self._carry_world is None else Phase.RETRACT),
+            Phase.RETRACT: (self._carry_world, 1.5, Phase.DONE),
+        }[self.phase]
+        u = min(1.0, self.elapsed / duration)
+        blend = u * u * (3.0 - 2.0 * u)
+        xyz = torch.lerp(self._phase_xyz_w, goal, blend)
+        goal_quat = self._grasp_quat
+        if self.phase == Phase.APPROACH:
+            goal_quat = torch.lerp(self._start_grasp_quat, goal_quat, blend)
+            goal_quat = goal_quat / goal_quat.norm()
+        cmd, position_error, rotation_error = self._pickup_ik(xyz, goal_quat, dt)
+        self.tracking_error = (position_error, rotation_error)
+        if not bool(torch.isfinite(cmd).all()):
+            return self.joint_ids, self._fail("Non-finite pickup IK result"), self.phase
+        self._last_command = cmd
+        close_enough = position_error < self.cfg.reach_tolerance_m and rotation_error < 0.35
+        if self.phase == Phase.CLOSE:
+            # Torque-limited fingers can displace the wrist while contacting the fruit.
+            close_enough = position_error < 0.04 and rotation_error < 0.45
+        self.stable = self.stable + dt if u == 1.0 and close_enough else 0.0
+        if self.stable >= self.cfg.settle_s:
+            self._phase_xyz_w, _ = self.grasp_pose_w()
+            self._enter(next_phase)
+        return self.joint_ids, cmd, self.phase
 
     @property
     def failure_reason(self):
@@ -198,6 +340,8 @@ class G1LeftArmController:
         """
         if dt <= 0:
             raise ValueError("dt must be positive")
+        if self._pickup_world is not None:
+            return self._step_pickup(dt)
         if self.phase in (Phase.IDLE, Phase.DONE, Phase.FAILED):
             return self.joint_ids, self.arm_q(), self.phase
         self.elapsed += dt

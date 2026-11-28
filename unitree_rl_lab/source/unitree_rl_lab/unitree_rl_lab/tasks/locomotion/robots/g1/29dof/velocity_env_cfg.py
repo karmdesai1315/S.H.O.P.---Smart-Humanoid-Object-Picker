@@ -196,6 +196,8 @@ def grocery_item(name: str, usd_file: str, side: int, level: int, x: float) -> R
 class AisleSceneCfg(RobotSceneCfg):
     """The walking scene (robot, sensors, lights, floor) plus shelves and a target object."""
 
+    test_obstacle: AssetBaseCfg | None = None
+
     # Head RGB-D camera, at the real G1's D435 mount (from Unitree's URDF: d435_joint on torso_link).
     # Cameras only render when the app is launched with --enable_cameras.
     head_camera = CameraCfg(
@@ -717,7 +719,7 @@ class RobotPlayEnvCfg(RobotEnvCfg):
         self.scene.terrain.terrain_generator.num_cols = 10
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
 
-    def enable_aisle(self, pickup=False):
+    def enable_aisle(self, pickup=False, obstacle=None):
         """Use the grocery aisle and wait for an RGB-D target during playback."""
         self.scene = AisleSceneCfg(
             num_envs=1,
@@ -729,6 +731,10 @@ class RobotPlayEnvCfg(RobotEnvCfg):
             sky_light=self.scene.sky_light,
         )
         self.commands.base_velocity.yaw_gain = 2.0
+        if obstacle is not None:
+            x, y, size_x, size_y, height = obstacle
+            self.scene.test_obstacle = static_box("test_obstacle", (size_x, size_y, height),
+                                                 (x, y, height / 2), (0.23, 0.34, 0.52))
         self.scene.terrain.terrain_type = "plane"
         self.scene.terrain.terrain_generator = None
         if pickup:

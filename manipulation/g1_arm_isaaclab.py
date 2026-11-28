@@ -46,6 +46,7 @@ class ArmConfig:
     reach_tolerance_m: float = 0.010
     joint_tolerance_rad: float = 0.09
     lift_m: float = 0.05
+    carry_retract_m: float = 0.13
     retract_m: float = 0.10
     settle_s: float = 0.3
     stage_timeout_s: float = 12.0
@@ -187,7 +188,7 @@ class G1LeftArmController:
         self._pickup_world = None
         self._enter(Phase.IDLE)
 
-    def start_pickup(self, target_xyz_w, facing_yaw):
+    def start_pickup(self, target_xyz_w, facing_yaw, carry_direction_w=None):
         """Approach a shelf object with the Inspire grasp center in world coordinates."""
         from isaaclab.utils.math import quat_from_euler_xyz
 
@@ -201,6 +202,9 @@ class G1LeftArmController:
         self._grasp_offset = self._pickup_world.new_tensor((0.185, -0.025, 0.0))
         self._approach_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, 0.07))
         self._lift_world = self._pickup_world + self._pickup_world.new_tensor((0.0, 0.0, self.cfg.lift_m))
+        self._carry_world = None
+        if carry_direction_w is not None:
+            self._carry_world = self._lift_world + self.cfg.carry_retract_m * carry_direction_w
         # Start with a JOINT-space PRE_GRASP waypoint. The camera-based
         # approach interpolation begins only after that waypoint is reached.
         pre = PRE_GRASP.to(device=self.device, dtype=self.dtype)
@@ -227,7 +231,7 @@ class G1LeftArmController:
     def finger_closure(self):
         if self.phase == Phase.CLOSE:
             return min(1.0, self.elapsed / 1.0)
-        return float(self.phase in (Phase.LIFT, Phase.DONE))
+        return float(self.phase in (Phase.LIFT, Phase.RETRACT, Phase.DONE))
 
     def _pickup_ik(self, xyz, goal_quat, dt):
         from isaaclab.utils.math import compute_pose_error
@@ -292,7 +296,8 @@ class G1LeftArmController:
             Phase.APPROACH: (self._approach_world, 3.0, Phase.REACH),
             Phase.REACH: (self._pickup_world, 1.5, Phase.CLOSE),
             Phase.CLOSE: (self._pickup_world, 1.25, Phase.LIFT),
-            Phase.LIFT: (self._lift_world, 2.0, Phase.DONE),
+            Phase.LIFT: (self._lift_world, 2.0, Phase.DONE if self._carry_world is None else Phase.RETRACT),
+            Phase.RETRACT: (self._carry_world, 1.5, Phase.DONE),
         }[self.phase]
         u = min(1.0, self.elapsed / duration)
         blend = u * u * (3.0 - 2.0 * u)

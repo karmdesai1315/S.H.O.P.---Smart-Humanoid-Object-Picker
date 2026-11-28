@@ -27,6 +27,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self.hold_yaw_w = torch.zeros_like(self.holding, dtype=self.target_pos_w.dtype)
         if cfg.external_target:
             self._target_received = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            self._terminal_yaw = torch.full_like(self.hold_yaw_w, float("nan"))
         self.radius_range = tuple(cfg.initial_radius_range)
         for name in (
             "target_error_x", "target_error_y", "target_distance",
@@ -59,6 +60,9 @@ class TargetVelocityCommand(UniformVelocityCommand):
         # Hold the last valid bearing when the target is too close to define a heading.
         fallback = self.target_bearing_w[env_ids] if self.cfg.yaw_gain is not None and not reset else yaw
         bearing = torch.where(distance > self.cfg.min_bearing_distance, bearing, fallback)
+        if self.cfg.external_target:
+            terminal = self._terminal_yaw[env_ids]
+            bearing = torch.where((distance <= self.cfg.stop_distance) & torch.isfinite(terminal), terminal, bearing)
         yaw_error = (bearing - yaw + math.pi) % (2.0 * math.pi) - math.pi
         return bearing, yaw_error
 
@@ -82,6 +86,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self.holding[env_ids] = False
         if self.cfg.external_target:
             self._target_received[env_ids] = False
+            self._terminal_yaw[env_ids] = float("nan")
             self.target_pos_w[env_ids] = self.robot.data.root_pos_w[env_ids, :2]
         elif self.cfg.target_xy is not None:
             # Pinpoint target relative to each environment's origin.
@@ -117,12 +122,14 @@ class TargetVelocityCommand(UniformVelocityCommand):
         elif self.cfg.fixed_forward_distance is not None:
             self.vel_command_b[env_ids, 0] = self.cfg.ranges.lin_vel_x[1]
 
-    def set_target_xy(self, env_ids, target_xy_w: torch.Tensor) -> None:
+    def set_target_xy(self, env_ids, target_xy_w: torch.Tensor, terminal_yaw=None) -> None:
         """Supply a detected ground-plane target in world coordinates."""
         if not self.cfg.external_target:
             raise RuntimeError("Enable external_target before setting a detected target")
         self.target_pos_w[env_ids] = target_xy_w
         self._target_received[env_ids] = True
+        self._terminal_yaw[env_ids] = float("nan") if terminal_yaw is None else terminal_yaw
+        self.holding[env_ids] = False
 
     def hold_position(self, env_ids) -> None:
         """Latch the robot's pickup stance independently of the observed object."""
@@ -160,7 +167,13 @@ class TargetVelocityCommand(UniformVelocityCommand):
             self._update_target_yaw(slice(None))
             # walk forward at lin_vel_x while turning toward the target, stop inside the stop zone
             reached = self.target_distance <= self.cfg.stop_distance
-            self.vel_command_b[:, 0] = (~reached) * self.cfg.ranges.lin_vel_x[1]
+            forward = ~reached
+            if self.cfg.external_target:
+                # Turn before driving into a new waypoint; preserve the training command distribution.
+                yaw = self._root_yaw(slice(None))
+                heading_error = (self.target_bearing_w - yaw + math.pi) % math.tau - math.pi
+                forward = forward & (~torch.isfinite(self._terminal_yaw) | (heading_error.abs() < math.radians(25)))
+            self.vel_command_b[:, 0] = forward * self.cfg.ranges.lin_vel_x[1]
             if self.cfg.external_target:
                 self.vel_command_b[waiting] = 0.0
             self._apply_hold_command()

@@ -143,9 +143,11 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                             print("[SHOP] Banana detected. No feasible stance cells for this target.")
                             continue
                         approach = candidate.new_tensor(region.approach)
-                        command.set_stop_region(region.mask, region.origin, region.resolution)
+                        command.set_stop_region(region.stop_mask, region.origin, region.resolution)
                         draw_stance_region(draw, region, floor_z)
-                        print(f"[SHOP] Stance map: {np.count_nonzero(region.mask)} reachable floor cells.")
+                        print(f"[SHOP] Stance map: {np.count_nonzero(region.mask)} reachable floor cells. "
+                              f"Stopping edge: {np.count_nonzero(region.stop_mask)} cells, "
+                              f"{region.outward_shift * 100:.1f} cm farther out.")
                     goal = candidate
                     command.cfg.stop_distance = APPROACH_STOP_M
                     command.set_target_xy([0], approach)

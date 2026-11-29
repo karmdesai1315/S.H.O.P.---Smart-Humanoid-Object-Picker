@@ -390,7 +390,9 @@ class StanceRegion:
     origin: np.ndarray
     resolution: float
     mask: np.ndarray
+    stop_mask: np.ndarray
     approach: np.ndarray
+    outward_shift: float
 
     def centers(self):
         return self.origin + (np.argwhere(self.mask) + 0.5) * self.resolution
@@ -400,13 +402,14 @@ def build_stance_region(reach, goal, preferred, ground_z, torso_offset, torso_ba
                         lift_height, obstacle=None, *, grasp_height=0.0, approach_height=APPROACH_Z):
     """Rasterize reachable body positions on the aisle side of the detected target."""
     resolution = 0.045
-    shape = (17, 17)
+    # Extend the old grid two rows toward the aisle, preserving all original cell centers.
+    shape = (17, 19)
     side = math.copysign(1.0, goal[1] - np.mean(aisle_bounds))
-    origin = goal[:2] - (0, side * 0.37) - np.asarray(shape) * resolution / 2
+    origin = goal[:2] - (0, side * (0.37 + resolution)) - np.asarray(shape) * resolution / 2
     cells = np.indices(shape).reshape(2, -1).T
     xy = origin + (cells + 0.5) * resolution
     relative = goal[:2] - xy
-    usable = (relative[:, 1] * side > 0.20) & (np.linalg.norm(relative, axis=1) < 0.74)
+    usable = (relative[:, 1] * side > 0.20) & (np.linalg.norm(relative, axis=1) < 0.74 + 2 * resolution)
     usable &= (xy[:, 1] >= aisle_bounds[0] + 0.18) & (xy[:, 1] <= aisle_bounds[1] - 0.18)
     if obstacle is not None:
         center, half_size = obstacle
@@ -432,8 +435,14 @@ def build_stance_region(reach, goal, preferred, ground_z, torso_offset, torso_ba
     padded = np.pad(mask, 1)
     interior = mask & padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
     candidates = origin + (np.argwhere(interior if interior.any() else mask) + 0.5) * resolution
-    approach = candidates[np.argmin(np.linalg.norm(candidates - preferred, axis=1))]
-    return StanceRegion(origin, resolution, mask, approach)
+    baseline = candidates[np.argmin(np.linalg.norm(candidates - preferred, axis=1))]
+    rows = np.flatnonzero(mask.any(axis=0))
+    edge_row = rows[0] if side > 0 else rows[-1]
+    stop_mask = mask & (np.arange(shape[1]) == edge_row)
+    edge = origin + (np.argwhere(stop_mask) + 0.5) * resolution
+    approach = edge[np.argmin(np.abs(edge[:, 0] - baseline[0]))]
+    outward_shift = float(side * (baseline[1] - approach[1]))
+    return StanceRegion(origin, resolution, mask, stop_mask, approach, outward_shift)
 
 
 def select_stance(start, target, shelf_yaw, routes, score_grasp, rejected, standoff, projected=()):

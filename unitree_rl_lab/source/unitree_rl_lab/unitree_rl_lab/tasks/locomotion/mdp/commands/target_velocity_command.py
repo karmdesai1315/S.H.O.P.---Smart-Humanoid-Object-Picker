@@ -25,6 +25,8 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self.holding = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.hold_xy_w = self.target_pos_w.clone()
         self.hold_yaw_w = torch.zeros_like(self.holding, dtype=self.target_pos_w.dtype)
+        self._stop_region = None
+        self._turn_only = False
         if cfg.external_target:
             self._target_received = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             self._terminal_yaw = torch.full_like(self.hold_yaw_w, float("nan"))
@@ -41,6 +43,27 @@ class TargetVelocityCommand(UniformVelocityCommand):
     def target_distance(self) -> torch.Tensor:
         """Current horizontal distance to the target for each robot."""
         return torch.linalg.vector_norm(self.target_pos_w - self.robot.data.root_pos_w[:, :2], dim=-1)
+
+    @property
+    def target_reached(self) -> torch.Tensor:
+        if self._stop_region is None:
+            return self.target_distance <= self.cfg.stop_distance
+        mask, origin, resolution = self._stop_region
+        cells = torch.floor((self.robot.data.root_pos_w[:, :2] - origin) / resolution).long()
+        x, y = cells.unbind(dim=-1)
+        nx, ny = mask.shape
+        valid = (x >= 0) & (y >= 0) & (x < nx) & (y < ny)
+        return valid & mask[x.clamp(0, nx - 1), y.clamp(0, ny - 1)]
+
+    def set_stop_region(self, mask, origin, resolution):
+        """Replace the circular stop condition for single-robot external playback."""
+        if not self.cfg.external_target or self.num_envs != 1:
+            raise RuntimeError("Stance regions require single-robot external playback")
+        self._stop_region = (
+            torch.as_tensor(mask, device=self.device, dtype=torch.bool),
+            self.target_pos_w.new_tensor(origin),
+            resolution,
+        )
 
     def _root_yaw(self, env_ids):
         w, x, y, z = self.robot.data.root_quat_w[env_ids].unbind(dim=-1)
@@ -87,6 +110,8 @@ class TargetVelocityCommand(UniformVelocityCommand):
         if self.cfg.external_target:
             self._target_received[env_ids] = False
             self._terminal_yaw[env_ids] = float("nan")
+            self._stop_region = None
+            self._turn_only = False
             self.target_pos_w[env_ids] = self.robot.data.root_pos_w[env_ids, :2]
         elif self.cfg.target_xy is not None:
             # Pinpoint target relative to each environment's origin.
@@ -122,7 +147,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
         elif self.cfg.fixed_forward_distance is not None:
             self.vel_command_b[env_ids, 0] = self.cfg.ranges.lin_vel_x[1]
 
-    def set_target_xy(self, env_ids, target_xy_w: torch.Tensor, terminal_yaw=None) -> None:
+    def set_target_xy(self, env_ids, target_xy_w: torch.Tensor, terminal_yaw=None, *, turn_only=False) -> None:
         """Supply a detected ground-plane target in world coordinates."""
         if not self.cfg.external_target:
             raise RuntimeError("Enable external_target before setting a detected target")
@@ -130,6 +155,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self._target_received[env_ids] = True
         self._terminal_yaw[env_ids] = float("nan") if terminal_yaw is None else terminal_yaw
         self.holding[env_ids] = False
+        self._turn_only = turn_only
 
     def hold_position(self, env_ids) -> None:
         """Latch the robot's pickup stance independently of the observed object."""
@@ -166,8 +192,8 @@ class TargetVelocityCommand(UniformVelocityCommand):
         if self.cfg.yaw_gain is not None:
             self._update_target_yaw(slice(None))
             # walk forward at lin_vel_x while turning toward the target, stop inside the stop zone
-            reached = self.target_distance <= self.cfg.stop_distance
-            forward = ~reached
+            reached = self.target_reached
+            forward = ~reached & (not self._turn_only)
             if self.cfg.external_target:
                 # Turn before driving into a new waypoint; preserve the training command distribution.
                 yaw = self._root_yaw(slice(None))
@@ -181,7 +207,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
 
         # Target stays fixed in world coordinates while the robot approaches.
         error_w = self.target_pos_w - self.robot.data.root_pos_w[:, :2]
-        reached = torch.linalg.vector_norm(error_w, dim=-1) <= self.cfg.stop_distance
+        reached = self.target_reached
         if self.cfg.fixed_forward_distance is not None:
             self.vel_command_b[:, 0] = (~reached) * self.cfg.ranges.lin_vel_x[1]
             self._apply_hold_command()

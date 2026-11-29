@@ -1,0 +1,259 @@
+"""Shared Stage 1 aisle playback. The caller provides its detector and pickup controller."""
+
+import math
+from importlib.metadata import version
+
+import cv2
+import numpy as np
+import torch
+from isaaclab.utils.math import quat_apply
+
+from shop_affordance import APPROACH_Z, ReachabilityMap, build_stance_region, yaw_rotation
+
+TARGET_SAMPLES = 2
+TARGET_SPREAD_M = 0.15
+SETTLE_SECONDS = 0.5
+APPROACH_STOP_M = 0.20
+
+
+def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simulation_app, detection_xyz,
+                      *, grasp_height=0.0, approach_height=APPROACH_Z):
+    """Acquire a stationary world target and let Stage 1 track it."""
+    scene = env.unwrapped.scene
+    camera = scene["head_camera"]
+    robot = scene["robot"]
+    command = env.unwrapped.command_manager.get_term("base_velocity")
+    original_stop = command.cfg.stop_distance
+    dt = env.unwrapped.step_dt
+    origin = scene.env_origins[0].cpu().numpy()
+    floor_z = float(origin[2])
+    reach = None
+    draw = None
+    obstacle = None
+    if urdf is not None:
+        arm = pickup.arm
+        limits = robot.data.soft_joint_pos_limits[0, arm.joint_ids].cpu().numpy()
+        reach = ReachabilityMap(urdf, [robot.joint_names[i] for i in arm.joint_ids],
+                                limits, pickup.arm_module.PRE_GRASP.numpy())
+        scene_cfg = env.unwrapped.cfg.scene
+        left, right = scene_cfg.left_board_0, scene_cfg.right_board_0
+        aisle_bounds = np.array((right.init_state.pos[1] + right.spawn.size[1] / 2,
+                                 left.init_state.pos[1] - left.spawn.size[1] / 2)) + origin[1]
+        if args.aisle_obstacle:
+            x, y, size_x, size_y, _ = args.aisle_obstacle
+            obstacle = (origin[:2] + (x, y), np.array((size_x, size_y)) / 2)
+        draw = stance_debug_draw(args.headless)
+
+    obs = env.get_observations()
+    if version("rsl-rl-lib").startswith("2.3."):
+        obs, _ = obs
+
+    samples = []
+    goal = None
+    nearby_xyz = None
+    approach = None
+    region = None
+    rejected_target = None
+    settled_time = 0.0
+    arrived = False
+    facing = False  # False = walking to the approach spot, True = turning to face the object
+    approach_time = 0.0
+    step = 0
+    last_detection_frame = -1
+    print(f"[YOLO] Waiting for {args.target}.")
+    with torch.inference_mode():
+        while simulation_app.is_running():
+            if pickup is not None:
+                pickup.step(dt)
+                if args.stop_after_pickup and pickup.result_printed:
+                    if pickup.lift_hold < 0.4:
+                        raise RuntimeError("Floating-base pickup was not verified")
+                    return
+            obs, _, dones, _ = env.step(policy(obs))
+            step += 1
+            if dones[0].item():
+                goal = None
+                nearby_xyz = None
+                approach = None
+                region = None
+                rejected_target = None
+                draw_stance_region(draw, None, floor_z)
+                samples.clear()
+                settled_time = 0.0
+                arrived = False
+                facing = False
+                approach_time = 0.0
+                command.cfg.stop_distance = original_stop
+                last_detection_frame = -1
+                if pickup is not None:
+                    pickup.reset()
+                print(f"[AISLE] Episode reset. Looking for {args.target} again.")
+                continue
+
+            close_to_goal = goal is not None and command.target_distance[0].item() < 0.65
+            refine_grasp = pickup is not None and close_to_goal and not arrived
+            if (goal is None or refine_grasp or args.show) and step % args.detect_every == 0:
+                data = camera.data
+                frame_number = camera.frame[0].item()
+                if goal is None and frame_number == last_detection_frame:
+                    continue
+                last_detection_frame = frame_number
+                rgb = data.output["rgb"][0, ..., :3].cpu().numpy()
+                frame = np.ascontiguousarray(rgb[:, :, ::-1], dtype=np.uint8)
+                result = model.predict(
+                    frame, imgsz=max(frame.shape[:2]), classes=[target_class], conf=args.conf, verbose=False
+                )[0]
+                if args.show:
+                    cv2.imshow("G1 head camera", result.plot())
+                    cv2.waitKey(1)
+                if goal is None:
+                    point = detection_xyz(data, result)
+                    if point is None or not torch.isfinite(point).all().item():
+                        samples.clear()
+                        continue
+                    samples.append(point)
+                    if len(samples) < TARGET_SAMPLES:
+                        continue
+                    points = torch.stack(samples)
+                    candidate = points.median(dim=0).values
+                    if (points[:, :2] - candidate[:2]).norm(dim=1).amax().item() > TARGET_SPREAD_M:
+                        samples.pop(0)
+                        continue
+
+                    side = 1.0 if (candidate[1] - scene.env_origins[0, 1]).item() >= 0.0 else -1.0
+                    approach = candidate[:2].clone()
+                    approach[1] -= side * args.pickup_standoff
+                    if reach is not None:
+                        point_w = candidate.cpu().numpy()
+                        if rejected_target is not None and np.linalg.norm(point_w - rejected_target) < 0.045:
+                            samples.pop(0)
+                            continue
+                        torso_xyz, torso_basis = torso_pose(pickup.arm)
+                        root_xy = robot.data.root_pos_w[0, :2].cpu().numpy()
+                        world_to_heading = yaw_rotation(-command._root_yaw([0])[0].item())
+                        region = build_stance_region(
+                            reach, point_w, approach.cpu().numpy(), floor_z,
+                            world_to_heading @ (torso_xyz - np.r_[root_xy, floor_z]),
+                            world_to_heading @ torso_basis, aisle_bounds, pickup.arm.cfg.lift_m, obstacle,
+                            grasp_height=grasp_height, approach_height=approach_height,
+                        )
+                        if region is None:
+                            rejected_target = point_w
+                            samples.pop(0)
+                            print("[SHOP] Banana detected. No feasible stance cells for this target.")
+                            continue
+                        approach = candidate.new_tensor(region.approach)
+                        command.set_stop_region(region.mask, region.origin, region.resolution)
+                        draw_stance_region(draw, region, floor_z)
+                        print(f"[SHOP] Stance map: {np.count_nonzero(region.mask)} reachable floor cells.")
+                    goal = candidate
+                    command.cfg.stop_distance = APPROACH_STOP_M
+                    command.set_target_xy([0], approach)
+                    print(f"[AISLE] Walking to the spot in front of it: XY={approach.tolist()}")
+                    # The next command update supplies Stage 1's existing target and yaw observations.
+                    dx, dy = (goal[:2] - robot.data.root_pos_w[0, :2]).tolist()
+                    yaw = command._root_yaw([0]).item()
+                    bearing = math.remainder(math.atan2(dy, dx) - yaw, math.tau)
+                    print(
+                        f"[YOLO] Locked {args.target}: r={math.hypot(dx, dy):.2f} m, "
+                        f"theta={math.degrees(bearing):+.1f} deg, world XYZ={goal.tolist()}"
+                    )
+                elif refine_grasp:
+                    point = detection_xyz(data, result)
+                    if point is not None and (point - goal).norm().item() < 0.12:
+                        nearby_xyz = point if nearby_xyz is None else torch.lerp(nearby_xyz, point, 0.35)
+
+            if goal is not None and not arrived and not facing:
+                # Keep the original walk-then-face handoff and substitute the stance mask for arrival.
+                xy_speed = robot.data.root_lin_vel_w[0, :2].norm().item()
+                at_spot = command.target_reached[0].item() and xy_speed < 0.08
+                approach_time = approach_time + dt if at_spot else 0.0
+                if approach_time >= SETTLE_SECONDS:
+                    facing = True
+                    command.cfg.stop_distance = original_stop
+                    command.set_target_xy([0], goal[:2], turn_only=region is not None)
+                    print("[AISLE] In front of the shelf. Turning to face the object.")
+
+            elif goal is not None and not arrived:
+                # Face the banana using the original bearing. Recover the stance if turning drifts outside it.
+                in_stance = command.target_reached[0].item()
+                if region is not None and not in_stance:
+                    facing = False
+                    approach_time = settled_time = 0.0
+                    command.cfg.stop_distance = APPROACH_STOP_M
+                    command.set_target_xy([0], approach)
+                    continue
+                distance = command.target_distance[0].item()
+                xy_speed = robot.data.root_lin_vel_w[0, :2].norm().item()
+                yaw_error = abs(command.metrics["target_yaw_error"][0].item())
+                yaw_rate = abs(robot.data.root_ang_vel_w[0, 2].item())
+                if step % 50 == 0:
+                    print(
+                        f"[DEBUG] dist={distance:.2f} in_stance={in_stance}  "
+                        f"speed={xy_speed:.3f} (need < 0.05)  "
+                        f"yaw_err={math.degrees(yaw_error):.1f} deg (need < 15)  "
+                        f"yaw_rate={yaw_rate:.2f} (need < 0.3)"
+                    )
+                settled = (
+                    in_stance
+                    and xy_speed < 0.05
+                    and yaw_error < math.radians(15)
+                    and yaw_rate < 0.3
+                )
+                settled_time = settled_time + dt if settled else 0.0
+                if settled_time >= SETTLE_SECONDS:
+                    arrived = True
+                    print(f"[AISLE] Settled {distance:.3f} m from the detected point.")
+                    if args.stance_only:
+                        command.hold_position([0])
+                        print("[SHOP] Stance validated from the actual stopped pose.")
+                    elif pickup is not None:
+                        target = goal if nearby_xyz is None else nearby_xyz
+                        dx, dy = (target[:2] - robot.data.root_pos_w[0, :2]).tolist()
+                        heading = math.atan2(dy, dx)  # point the grasp at the banana even if the body is a few degrees off
+                        pickup.start(target, heading)
+                    if args.target == "banana":
+                        # Simulation diagnostic only. Navigation uses RGB-D exclusively.
+                        banana_xy = goal.new_tensor(env.unwrapped.cfg.scene.target_object.init_state.pos[:2])
+                        banana_xy += scene.env_origins[0, :2]
+                        banana_distance = (banana_xy - robot.data.root_pos_w[0, :2]).norm().item()
+                        print(f"[AISLE] Distance to the banana USD origin: {banana_distance:.3f} m.")
+
+
+def stance_debug_draw(headless):
+    """Draw viewport-only floor markings so the RGB-D sensor sees the original scene."""
+    if headless:
+        return None
+    try:
+        import omni.kit.app
+
+        manager = omni.kit.app.get_app().get_extension_manager()
+        manager.set_extension_enabled_immediate("isaacsim.util.debug_draw", True)
+        from isaacsim.util.debug_draw import _debug_draw
+    except (ImportError, RuntimeError) as error:
+        print(f"[SHOP] Viewport stance overlay unavailable: {error}")
+        return None
+    return _debug_draw.acquire_debug_draw_interface()
+
+
+def draw_stance_region(draw, region, floor_z):
+    if draw is None:
+        return
+    draw.clear_lines()
+    if region is None:
+        return
+    centers = region.centers()
+    # Two strokes per cell give a floor patch without a rendered scene prim.
+    half = region.resolution / 2
+    z = floor_z + 0.008
+    starts = [(float(x - half), float(y + row * half), z) for x, y in centers for row in (-0.5, 0.5)]
+    ends = [(float(x + half), float(y + row * half), z) for x, y in centers for row in (-0.5, 0.5)]
+    draw.draw_lines(starts, ends, [(1.0, 0.42, 0.02, 1.0)] * len(starts), [4.0] * len(starts))
+
+
+def torso_pose(arm):
+    robot = arm.robot
+    torso_xyz = robot.data.body_link_pos_w[0, arm.torso_id]
+    quat = robot.data.body_link_quat_w[0, arm.torso_id]
+    basis = torch.eye(3, device=quat.device, dtype=quat.dtype)
+    return torso_xyz.cpu().numpy(), quat_apply(quat.expand(3, 4), basis).T.cpu().numpy()

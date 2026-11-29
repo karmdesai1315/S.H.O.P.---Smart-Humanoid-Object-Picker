@@ -105,6 +105,44 @@ class ReachabilityMap:
         distance = translation + 0.025 * angle
         return self.seeds[np.argsort(distance)[:count]]
 
+    def stance_reach(self, goals, orientations):
+        """Test the approach, grasp and lift endpoints for a batch of standing poses."""
+        # Seed from the precomputed reachability samples closest to the approach pose.
+        approach = goals["approach"]
+        position_cost = np.sum(self.points**2, axis=1) - 2 * approach @ self.points.T
+        orientation_cost = -2 * orientations.reshape(-1, 9) @ self.rotations.reshape(-1, 9).T
+        joints = self.seeds[np.argmin(position_cost + 0.025 * orientation_cost, axis=1)]
+        feasible = np.ones(len(joints), dtype=bool)
+        for xyz in (approach, goals["grasp"], goals["lift"]):
+            indices = np.flatnonzero(feasible)
+            if not len(indices):
+                break
+            q = joints[indices]
+            desired = orientations[indices]
+            for _ in range(55):
+                point, basis, pivots, axes = self.fk(q)
+                pos_error = xyz[indices] - point
+                delta = desired @ basis.swapaxes(-1, -2)
+                vector = np.stack((delta[:, 2, 1] - delta[:, 1, 2], delta[:, 0, 2] - delta[:, 2, 0],
+                                   delta[:, 1, 0] - delta[:, 0, 1]), axis=1) / 2
+                sine = np.linalg.norm(vector, axis=1)
+                cosine = np.clip((np.trace(delta, axis1=1, axis2=2) - 1) / 2, -1, 1)
+                angle = np.arctan2(sine, cosine)
+                reached = (np.linalg.norm(pos_error, axis=1) < 0.015) & (angle < 0.23)
+                if reached.all():
+                    break
+                rot_error = vector * (angle / np.maximum(sine, 1e-9))[:, None]
+                jac = np.concatenate((np.cross(axes, point[:, None] - pivots), 0.18 * axes), axis=-1)
+                jac = jac.swapaxes(-1, -2)
+                transpose = jac.swapaxes(-1, -2)
+                error = np.concatenate((pos_error, 0.18 * rot_error), axis=-1)
+                step = transpose @ np.linalg.solve(jac @ transpose + 0.05**2 * np.eye(6), error[..., None])
+                update = np.clip(step[..., 0], -0.15, 0.15)
+                q = np.clip(q + np.where(reached[:, None], 0, update), self.low, self.high)
+            joints[indices] = q
+            feasible[indices] = reached
+        return feasible
+
     def project_stances(self, goal, grasp_yaw, body_to_torso, torso_in_heading):
         """Place the inverted samples at the grasp and slice for upright G1 stances."""
         grasp_basis = grasp_rotation(grasp_yaw)
@@ -345,6 +383,57 @@ class Stance:
     yaw: float
     grasp_yaw: float
     route: list
+
+
+@dataclass
+class StanceRegion:
+    origin: np.ndarray
+    resolution: float
+    mask: np.ndarray
+    approach: np.ndarray
+
+    def centers(self):
+        return self.origin + (np.argwhere(self.mask) + 0.5) * self.resolution
+
+
+def build_stance_region(reach, goal, preferred, ground_z, torso_offset, torso_basis, aisle_bounds,
+                        lift_height, obstacle=None, *, grasp_height=0.0, approach_height=APPROACH_Z):
+    """Rasterize reachable body positions on the aisle side of the detected target."""
+    resolution = 0.045
+    shape = (17, 17)
+    side = math.copysign(1.0, goal[1] - np.mean(aisle_bounds))
+    origin = goal[:2] - (0, side * 0.37) - np.asarray(shape) * resolution / 2
+    cells = np.indices(shape).reshape(2, -1).T
+    xy = origin + (cells + 0.5) * resolution
+    relative = goal[:2] - xy
+    usable = (relative[:, 1] * side > 0.20) & (np.linalg.norm(relative, axis=1) < 0.74)
+    usable &= (xy[:, 1] >= aisle_bounds[0] + 0.18) & (xy[:, 1] <= aisle_bounds[1] - 0.18)
+    if obstacle is not None:
+        center, half_size = obstacle
+        usable &= (np.abs(xy - center) > half_size + 0.23).any(axis=1)
+    cells, xy, relative = cells[usable], xy[usable], relative[usable]
+    if not len(cells):
+        return None
+    yaw = np.arctan2(relative[:, 1], relative[:, 0])
+    basis = yaw_rotation(yaw)
+    torso_positions = np.column_stack((xy, np.full(len(xy), ground_z))) + (basis @ torso_offset[:, None])[..., 0]
+    inverse_torso = (basis @ torso_basis).swapaxes(-1, -2)
+    grasp_in_torso = inverse_torso @ grasp_rotation(yaw)
+    goals = {
+        name: (inverse_torso @ (goal + (0, 0, grasp_height + height) - torso_positions)[..., None])[..., 0]
+        for name, height in (("approach", approach_height), ("grasp", 0), ("lift", lift_height))
+    }
+    reachable = reach.stance_reach(goals, grasp_in_torso)
+    mask = np.zeros(shape, dtype=bool)
+    mask[tuple(cells[reachable].T)] = True
+    if not mask.any():
+        return None
+    # Aim for an interior cell near the original approach point where possible.
+    padded = np.pad(mask, 1)
+    interior = mask & padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
+    candidates = origin + (np.argwhere(interior if interior.any() else mask) + 0.5) * resolution
+    approach = candidates[np.argmin(np.linalg.norm(candidates - preferred, axis=1))]
+    return StanceRegion(origin, resolution, mask, approach)
 
 
 def select_stance(start, target, shelf_yaw, routes, score_grasp, rejected, standoff, projected=()):

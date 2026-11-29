@@ -285,6 +285,9 @@ class G1LeftArmController:
         offset = jacobians.shape[-1] - self.robot.num_joints
         body_offset = len(self.robot.body_names) - jacobians.shape[1]
         row = body_id - body_offset
+        if row < 0:
+            # fixed base: the root (pelvis) is locked, so the arm joints don't move it
+            return jacobians.new_zeros((3, 7))
         if offset not in (0, 6) or body_offset not in (0, 1) or not 0 <= row < jacobians.shape[1]:
             raise RuntimeError(f"Unsupported Jacobian layout for body {body_id}: {tuple(jacobians.shape)}")
         cols = [j + offset for j in self.joint_ids]
@@ -354,8 +357,9 @@ class G1LeftArmController:
         current_clearance, _, current_link = self._torso_clearance(jacobians)
         self.safety_clearance_m = float(current_clearance.item())
         self.safety_link = current_link
+        # predict from this tick's change in command (the sag fix keeps cmd ahead of the measured arm on purpose)
         proposed_clearance, _, predicted_link = self._torso_clearance(
-            jacobians, cmd - self.arm_q()
+            jacobians, cmd - self._last_command
         )
         min_clearance = self.cfg.torso_safety_margin_m
         is_below_margin = float(proposed_clearance.item()) < min_clearance
@@ -417,7 +421,10 @@ class G1LeftArmController:
                     dq = dq + (direction / direction_norm) * (
                         self.cfg.max_speed_rad_s * dt * self.cfg.avoidance_share * strength
                     )
-        desired = self._clip(self.arm_q() + dq.clamp(-0.15, 0.15))
+        desired = self._last_command + 0.2 * dq.clamp(-0.15, 0.15)
+        q = self.arm_q()
+        # build on the last command so gravity can't pull it down; cap at 0.15 rad past the real arm so it can't shove
+        desired = self._clip(torch.maximum(q - 0.15, torch.minimum(q + 0.15, desired)))
         max_delta = self.cfg.max_speed_rad_s * dt
         cmd = self._clip(self._last_command + (desired - self._last_command).clamp(-max_delta, max_delta))
         return cmd, pos_error.norm().item(), rot_error.norm().item()

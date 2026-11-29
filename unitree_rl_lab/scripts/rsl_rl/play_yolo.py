@@ -1,11 +1,10 @@
-"""Walk the Stage 1 G1 policy to the banana, then reach, grasp, and lift it.
+"""Walk the Stage 1 G1 policy to the shelf object, then reach, grasp, and lift it.
 
 Run from unitree_rl_lab with --checkpoint /path/to/stage1.pt.
 Use --show to display detections in a desktop session.
 """
 
 import argparse
-import json
 import math
 import sys
 from pathlib import Path
@@ -15,14 +14,15 @@ from isaaclab.app import AppLauncher
 import cli_args
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--target", default="banana", help="YOLO class to approach.")
+parser.add_argument("--target", default="apple", help="YOLO class to approach.")
 parser.add_argument("--yolo_model", default="yolov8n-seg.pt", help="YOLO weights file.")
 parser.add_argument("--conf", type=float, default=0.25, help="Minimum YOLO confidence.")
 parser.add_argument("--detect_every", type=int, default=5, help="Steps between detections.")
 parser.add_argument("--show", action="store_true", help="Show the original head-camera detections.")
 parser.add_argument("--inspire_urdf", help="Path to the G1 Inspire DFQ URDF in unitree_ros.")
 parser.add_argument("--walk_only", action="store_true", help="Run the aisle demo with the original walking robot.")
-parser.add_argument("--ik_diagnostic", action="store_true", help="Test one fixed-base grasp using the simulated banana pose.")
+parser.add_argument("--ik_diagnostic", "--fixed_base", action="store_true",
+                    help="Lock the base and automatically grasp and lift the shelf object.")
 parser.add_argument("--record_pickup_trace", type=Path, help="Save a successful diagnostic's arm and finger commands for training.")
 parser.add_argument("--pickup_debug", action="store_true", help="Print tracking errors and left-arm contacts during pickup.")
 parser.add_argument("--stance_only", action="store_true", help="Use the affordance planner and Stage 1 to reach a stance, then stop.")
@@ -40,8 +40,8 @@ AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if not args.checkpoint and not args.ik_diagnostic:
     parser.error("--checkpoint must point to a trained walking or pickup-balance policy")
-if args.ik_diagnostic and (args.walk_only or args.show or args.target.strip().lower() != "banana"):
-    parser.error("--ik_diagnostic tests the banana directly and cannot be combined with --walk_only or --show")
+if args.ik_diagnostic and (args.walk_only or args.show):
+    parser.error("--ik_diagnostic uses the simulated object pose and cannot be combined with --walk_only or --show")
 if args.stance_only and (args.walk_only or args.ik_diagnostic or args.fixed_standoff):
     parser.error("--stance_only uses the Inspire robot and the affordance planner")
 if (args.diagnostic_stance or args.diagnostic_grasp_yaw is not None or args.diagnostic_carry) and not args.ik_diagnostic:
@@ -74,7 +74,7 @@ from isaaclab.utils.math import quat_apply
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from unitree_rl_lab.assets.robots.unitree import INSPIRE_LEFT_GRASP
 from unitree_rl_lab.utils.parser_cfg import parse_env_cfg
-from shop_aisle_playback import SETTLE_SECONDS, walk_to_detection
+from shop_aisle_playback import run_fixed_base_pickup, walk_to_detection
 
 TASK = "Unitree-G1-29dof-Velocity"
 TARGET_SAMPLES = 2  # lock the target on the first detection with valid depth
@@ -134,7 +134,7 @@ def detection_xyz(camera_data, result, max_depth=6.0):
     return None
 
 
-class BananaPickup:
+class ObjectPickup:
     """Coordinate the left arm and Inspire fingers while PPO controls the remaining joints."""
 
     def __init__(self, env):
@@ -147,7 +147,7 @@ class BananaPickup:
         self.Phase = Phase
         self.arm_module = sys.modules[G1LeftArmController.__module__]
         self.robot = env.scene["robot"]
-        self.banana = env.scene["target_object"]
+        self.object = env.scene["target_object"]
         self.action = env.action_manager.get_term("JointPositionAction")
         self.command = env.command_manager.get_term("base_velocity")
         self.contact_sensor = env.scene["contact_forces"]
@@ -178,11 +178,11 @@ class BananaPickup:
             direction = torch.cat((xy / xy.norm().clamp_min(1e-6), xy.new_zeros(1)))
         self.arm.start_pickup(goal, heading, direction)
         self.action.begin_pickup([0])
-        self.start_height = self.banana.data.root_pos_w[0, 2].item()
+        self.start_height = self.object.data.root_com_pos_w[0, 2].item()
         print(f"[PICKUP] Reaching toward detected XYZ {goal.tolist()}.")
 
     def has_payload(self):
-        fruit = self.banana.data.root_pos_w[0]
+        fruit = self.object.data.root_com_pos_w[0]
         center, _ = self.arm.grasp_pose_w()
         return (fruit[2].item() - self.start_height >= 0.045
                 and (fruit - center).norm().item() < 0.13)
@@ -214,13 +214,13 @@ class BananaPickup:
             print(f"[PICKUP] {self.arm.failure_reason}. Peak base drift: {self.peak_drift.item():.3f} m.")
         elif phase == self.Phase.DONE:
             self.done_time += dt
-            fruit = self.banana.data.root_pos_w[0]
+            fruit = self.object.data.root_com_pos_w[0]
             lift = fruit[2].item() - self.start_height
             holding = self.has_payload()
             self.lift_hold = self.lift_hold + dt if holding else 0.0
             if self.lift_hold >= 0.4 or self.done_time >= 2.0:
-                status = "Picked up banana" if self.lift_hold >= 0.4 else "Grasp not verified"
-                print(f"[PICKUP] {status}. Banana lift: {lift:.3f} m. Peak base drift: {self.peak_drift.item():.3f} m.")
+                status = f"Picked up {args.target}" if self.lift_hold >= 0.4 else "Grasp not verified"
+                print(f"[PICKUP] {status}. Object lift: {lift:.3f} m. Peak base drift: {self.peak_drift.item():.3f} m.")
                 self.result_printed = True
         return q_target
 
@@ -243,42 +243,13 @@ class BananaPickup:
         )
 
 
-@torch.inference_mode()
-def run_ik_diagnostic(env, heading):
-    env.reset()
-    pickup = BananaPickup(env)
-    if not pickup.robot.is_fixed_base:
-        raise RuntimeError("IK diagnostic requires a fixed-base Inspire articulation")
-    zeros = torch.zeros((env.num_envs, env.action_manager.total_action_dim), device=env.device)
-    dt = env.step_dt
-    for _ in range(math.ceil(SETTLE_SECONDS / dt)):
-        env.step(zeros)
-    pickup.start(pickup.banana.data.root_pos_w[0], heading, carry=args.diagnostic_carry)
-    samples = []
-    while simulation_app.is_running():
-        q_target = pickup.step(dt)
-        if args.record_pickup_trace:
-            samples.append(torch.cat((q_target, q_target.new_tensor([pickup.closure]))))
-        if pickup.result_printed:
-            if pickup.lift_hold < 0.4:
-                raise RuntimeError("Fixed-base pickup failed. Check the phase and tracking log above.")
-            if args.record_pickup_trace:
-                with args.record_pickup_trace.open("x", encoding="utf-8") as file:
-                    json.dump({"dt": dt, "samples": torch.stack(samples).cpu().tolist()}, file)
-                print(f"[PICKUP] Saved training trace to {args.record_pickup_trace}")
-            return
-        _, _, terminated, timed_out, _ = env.step(zeros)
-        if terminated[0].item() or timed_out[0].item():
-            raise RuntimeError("Fixed-base diagnostic reset before pickup completed")
-
-
 def main():
     args.target = args.target.strip().lower()
-    if not args.walk_only and args.target != "banana":
-        raise ValueError("Pickup is configured for banana. Use --walk_only to approach another class.")
+    if not args.walk_only and args.target != "apple":
+        raise ValueError("Pickup is configured for apple. Use --walk_only to approach another class.")
     env_cfg = parse_env_cfg(TASK, device=args.device, entry_point_key="play_env_cfg_entry_point")
     checkpoint = retrieve_file_path(args.checkpoint) if args.checkpoint else None
-    env_cfg.enable_aisle(pickup=not args.walk_only, obstacle=args.aisle_obstacle)
+    env_cfg.enable_aisle(obstacle=args.aisle_obstacle)
     if not args.walk_only:
         env_cfg.enable_inspire(args.inspire_urdf, checkpoint)
     if args.ik_diagnostic:
@@ -298,7 +269,7 @@ def main():
         robot_cfg.init_state.rot = (math.cos(stance_yaw / 2), 0.0, 0.0, math.sin(stance_yaw / 2))
         env = gym.make(TASK, cfg=env_cfg)
         try:
-            run_ik_diagnostic(env.unwrapped, heading)
+            run_fixed_base_pickup(env.unwrapped, ObjectPickup, heading, args, simulation_app)
         finally:
             env.close()
         return
@@ -318,7 +289,7 @@ def main():
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
         runner.load(checkpoint)
         policy = runner.get_inference_policy(device=env.unwrapped.device)
-        pickup = None if args.walk_only else BananaPickup(env.unwrapped)
+        pickup = None if args.walk_only else ObjectPickup(env.unwrapped)
         urdf = None if args.walk_only or args.fixed_standoff else env_cfg.scene.robot.spawn.asset_path
         walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simulation_app, detection_xyz)
     finally:

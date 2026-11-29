@@ -399,7 +399,8 @@ class StanceRegion:
 
 
 def build_stance_region(reach, goal, preferred, ground_z, torso_offset, torso_basis, aisle_bounds,
-                        lift_height, obstacle=None, *, grasp_height=0.0, approach_height=APPROACH_Z):
+                        lift_height, obstacle=None, *, grasp_height=0.0, approach_height=APPROACH_Z,
+                        grasp_retreat=0.0, approach_retreat=0.0):
     """Rasterize reachable body positions on the aisle side of the detected target."""
     resolution = 0.045
     # Extend the old grid two rows toward the aisle, preserving all original cell centers.
@@ -422,9 +423,12 @@ def build_stance_region(reach, goal, preferred, ground_z, torso_offset, torso_ba
     torso_positions = np.column_stack((xy, np.full(len(xy), ground_z))) + (basis @ torso_offset[:, None])[..., 0]
     inverse_torso = (basis @ torso_basis).swapaxes(-1, -2)
     grasp_in_torso = inverse_torso @ grasp_rotation(yaw)
+    forward = basis[:, :, 0]
+    grasp = goal + (0, 0, grasp_height) - grasp_retreat * forward
+    approach = grasp + (0, 0, approach_height) - approach_retreat * forward
     goals = {
-        name: (inverse_torso @ (goal + (0, 0, grasp_height + height) - torso_positions)[..., None])[..., 0]
-        for name, height in (("approach", approach_height), ("grasp", 0), ("lift", lift_height))
+        name: (inverse_torso @ (xyz - torso_positions)[..., None])[..., 0]
+        for name, xyz in (("approach", approach), ("grasp", grasp), ("lift", grasp + (0, 0, lift_height)))
     }
     reachable = reach.stance_reach(goals, grasp_in_torso)
     mask = np.zeros(shape, dtype=bool)

@@ -1,5 +1,6 @@
 """Shared Stage 1 aisle playback. The caller provides its detector and pickup controller."""
 
+import json
 import math
 from importlib.metadata import version
 
@@ -16,8 +17,60 @@ SETTLE_SECONDS = 0.5
 APPROACH_STOP_M = 0.20
 
 
+@torch.inference_mode()
+def run_fixed_base_pickup(env, pickup_factory, heading, args, simulation_app):
+    """Run one physical grasp with the pelvis locked and no walking policy."""
+    env.reset()
+    pickup = pickup_factory(env)
+    if not pickup.robot.is_fixed_base:
+        raise RuntimeError("Fixed-base pickup requires a fixed-base Inspire articulation")
+    zeros = torch.zeros((env.num_envs, env.action_manager.total_action_dim), device=env.device)
+    dt = env.step_dt
+
+    def step_sim():
+        _, _, terminated, timed_out, _ = env.step(zeros)
+        return bool(terminated[0].item() or timed_out[0].item())
+
+    for _ in range(math.ceil(SETTLE_SECONDS / dt)):
+        if not simulation_app.is_running():
+            return
+        if step_sim():
+            raise RuntimeError("Fixed-base scene reset before the grasp started")
+
+    data = pickup.object.data
+    # The apple asset's mass center is a better grasp reference than its USD origin.
+    target = data.root_com_pos_w[0].clone()
+    print("[PICKUP] Base locked. Starting automatic reach, close, and lift.")
+    pickup.start(target, heading, carry=args.diagnostic_carry)
+    samples = []
+    while simulation_app.is_running():
+        q_target = pickup.step(dt)
+        if args.record_pickup_trace:
+            samples.append(torch.cat((q_target, q_target.new_tensor([pickup.closure]))))
+        if pickup.result_printed:
+            if pickup.lift_hold < 0.4:
+                reason = pickup.arm.failure_reason or "object did not stay lifted near the hand"
+                raise RuntimeError(f"Fixed-base grasp failed in {pickup.arm.phase.value}: {reason}")
+            if args.record_pickup_trace:
+                with args.record_pickup_trace.open("x", encoding="utf-8") as file:
+                    json.dump({"dt": dt, "samples": torch.stack(samples).cpu().tolist()}, file)
+                print(f"[PICKUP] Saved training trace to {args.record_pickup_trace}")
+            if not args.headless and not args.record_pickup_trace:
+                print("[PICKUP] Lift verified. Holding the object in view.")
+                while simulation_app.is_running():
+                    if step_sim():
+                        return
+                    pickup.step(dt)
+                    if not pickup.has_payload():
+                        print("[PICKUP] Object slipped after the verified lift.")
+                        return
+            return
+        if step_sim():
+            raise RuntimeError("Fixed-base scene reset before the grasp completed")
+
+
 def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simulation_app, detection_xyz,
-                      *, grasp_height=0.0, approach_height=APPROACH_Z):
+                      *, grasp_height=0.0, approach_height=APPROACH_Z, grasp_retreat=0.0, approach_retreat=0.0):
     """Acquire a stationary world target and let Stage 1 track it."""
     scene = env.unwrapped.scene
     camera = scene["head_camera"]
@@ -136,11 +189,12 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                             world_to_heading @ (torso_xyz - np.r_[root_xy, floor_z]),
                             world_to_heading @ torso_basis, aisle_bounds, pickup.arm.cfg.lift_m, obstacle,
                             grasp_height=grasp_height, approach_height=approach_height,
+                            grasp_retreat=grasp_retreat, approach_retreat=approach_retreat,
                         )
                         if region is None:
                             rejected_target = point_w
                             samples.pop(0)
-                            print("[SHOP] Banana detected. No feasible stance cells for this target.")
+                            print(f"[SHOP] Detected {args.target}. No feasible stance cells for this target.")
                             continue
                         approach = candidate.new_tensor(region.approach)
                         command.set_stop_region(region.stop_mask, region.origin, region.resolution)
@@ -177,7 +231,7 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                     print("[AISLE] In front of the shelf. Turning to face the object.")
 
             elif goal is not None and not arrived:
-                # Face the banana using the original bearing. Recover the stance if turning drifts outside it.
+                # Face the object using the original bearing. Recover the stance if turning drifts outside it.
                 in_stance = command.target_reached[0].item()
                 if region is not None and not in_stance:
                     facing = False
@@ -212,14 +266,14 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                     elif pickup is not None:
                         target = goal if nearby_xyz is None else nearby_xyz
                         dx, dy = (target[:2] - robot.data.root_pos_w[0, :2]).tolist()
-                        heading = math.atan2(dy, dx)  # point the grasp at the banana even if the body is a few degrees off
+                        heading = math.atan2(dy, dx)
                         pickup.start(target, heading)
-                    if args.target == "banana":
+                    if args.target == "apple":
                         # Simulation diagnostic only. Navigation uses RGB-D exclusively.
-                        banana_xy = goal.new_tensor(env.unwrapped.cfg.scene.target_object.init_state.pos[:2])
-                        banana_xy += scene.env_origins[0, :2]
-                        banana_distance = (banana_xy - robot.data.root_pos_w[0, :2]).norm().item()
-                        print(f"[AISLE] Distance to the banana USD origin: {banana_distance:.3f} m.")
+                        object_xy = goal.new_tensor(env.unwrapped.cfg.scene.target_object.init_state.pos[:2])
+                        object_xy += scene.env_origins[0, :2]
+                        object_distance = (object_xy - robot.data.root_pos_w[0, :2]).norm().item()
+                        print(f"[AISLE] Distance to the {args.target} USD origin: {object_distance:.3f} m.")
 
 
 def stance_debug_draw(headless):

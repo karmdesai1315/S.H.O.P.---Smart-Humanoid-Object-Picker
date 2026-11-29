@@ -143,40 +143,6 @@ def shelf_top(level: int) -> float:
     return SHELF_HEIGHTS[level] + BOARD_THICKNESS / 2
 
 
-# Banana on the left shelf, middle level, near the front edge so the arm can reach it.
-BANANA_SHELF_LEVEL = 1  # 0 = bottom (0.40 m), 1 = middle (0.80 m), 2 = top (1.10 m)
-BANANA_POS = (2.0, AISLE_HALF_WIDTH + 0.10, shelf_top(BANANA_SHELF_LEVEL) + 0.022)
-
-
-def spawn_graspable_banana(prim_path, cfg, translation=None, orientation=None):
-    """Add mass, friction, and convex collision to the existing YCB visual asset."""
-    from pxr import UsdGeom, UsdPhysics, UsdShade
-
-    prim = sim_utils.spawn_from_usd(prim_path, cfg, translation=translation, orientation=orientation)
-    UsdPhysics.RigidBodyAPI.Apply(prim)
-    UsdPhysics.MassAPI.Apply(prim).CreateMassAttr(0.12)
-    material = UsdShade.Material.Define(prim.GetStage(), prim.GetPath().AppendChild("GripMaterial"))
-    physics = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
-    physics.CreateStaticFrictionAttr(1.2)
-    physics.CreateDynamicFrictionAttr(1.0)
-    def collision_meshes(parent):
-        if parent.IsInstance():
-            parent.SetInstanceable(False)
-        if parent.IsA(UsdGeom.Mesh):
-            yield parent
-        for child in parent.GetChildren():
-            yield from collision_meshes(child)
-
-    meshes = list(collision_meshes(prim))
-    if not meshes:
-        raise RuntimeError("The YCB banana USD contains no collision mesh")
-    for mesh in meshes:
-        UsdPhysics.CollisionAPI.Apply(mesh)
-        UsdPhysics.MeshCollisionAPI.Apply(mesh).CreateApproximationAttr("convexHull")
-        UsdShade.MaterialBindingAPI.Apply(mesh).Bind(material, materialPurpose="physics")
-    return prim
-
-
 # Grocery products from NVIDIA's asset library (YCB objects with physics already set up).
 # They are downloaded from NVIDIA's servers the first time they load.
 YCB_DIR = f"{ISAAC_NUCLEUS_DIR}/Props/YCB/Axis_Aligned_Physics"
@@ -231,18 +197,9 @@ class AisleSceneCfg(RobotSceneCfg):
     right_board_2 = board(-1, 2)
     right_back_panel = back_panel(-1)
 
-    target_object = AssetBaseCfg(
-        prim_path="{ENV_REGEX_NS}/TargetBanana",
-        spawn=sim_utils.UsdFileCfg(
-            usd_path=f"{ISAAC_NUCLEUS_DIR}/Props/YCB/Axis_Aligned/011_banana.usd",
-        ),
-        init_state=AssetBaseCfg.InitialStateCfg(
-            pos=BANANA_POS,
-            rot=(math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)),  # +90 deg yaw, wxyz
-        ),
-    )
+    target_object = grocery_item("TargetApple", "013_apple.usd", +1, 1, 2.0)
 
-    # other products on the shelves (distractors for perception) - switched off for now, banana only
+    # Optional shelf distractors for perception experiments.
     # cracker_box = grocery_item("CrackerBox", "003_cracker_box.usd", side=+1, level=1, x=1.5)
     # sugar_box = grocery_item("SugarBox", "004_sugar_box.usd", side=+1, level=0, x=2.3)
     # soup_can = grocery_item("SoupCan", "005_tomato_soup_can.usd", side=-1, level=1, x=1.8)
@@ -252,7 +209,7 @@ class AisleSceneCfg(RobotSceneCfg):
 class EventCfg:
     """Configuration for events."""
 
-    reset_banana: EventTerm | None = None
+    reset_target_object: EventTerm | None = None
 
     # startup
     physics_material = EventTerm(
@@ -719,7 +676,7 @@ class RobotPlayEnvCfg(RobotEnvCfg):
         self.scene.terrain.terrain_generator.num_cols = 10
         self.commands.base_velocity.ranges = self.commands.base_velocity.limit_ranges
 
-    def enable_aisle(self, pickup=False, obstacle=None):
+    def enable_aisle(self, obstacle=None):
         """Use the grocery aisle and wait for an RGB-D target during playback."""
         self.scene = AisleSceneCfg(
             num_envs=1,
@@ -737,18 +694,11 @@ class RobotPlayEnvCfg(RobotEnvCfg):
                                                  (x, y, height / 2), (0.23, 0.34, 0.52))
         self.scene.terrain.terrain_type = "plane"
         self.scene.terrain.terrain_generator = None
-        if pickup:
-            banana = self.scene.target_object
-            self.scene.target_object = RigidObjectCfg(
-                prim_path=banana.prim_path,
-                spawn=banana.spawn.replace(func=spawn_graspable_banana),
-                init_state=RigidObjectCfg.InitialStateCfg(pos=banana.init_state.pos, rot=banana.init_state.rot),
-            )
-            self.events.reset_banana = EventTerm(
-                func=mdp.reset_root_state_uniform,
-                mode="reset",
-                params={"pose_range": {}, "velocity_range": {}, "asset_cfg": SceneEntityCfg("target_object")},
-            )
+        self.events.reset_target_object = EventTerm(
+            func=mdp.reset_root_state_uniform,
+            mode="reset",
+            params={"pose_range": {}, "velocity_range": {}, "asset_cfg": SceneEntityCfg("target_object")},
+        )
         self.curriculum.terrain_levels = None
         self.curriculum.lin_vel_cmd_levels = None
         self.commands.base_velocity.external_target = True

@@ -69,6 +69,11 @@ class ArmConfig:
     approach_retreat_m: float = 0.090
     approach_height_m: float = 0.020
     close_hold_s: float = 1.25
+    grasp_pitch_rad: float = 0.0  # tilt the fingertips down (+) so the palm faces the fruit more
+    lift_back_m: float = 0.0  # (unused now that LIFT retreats in joint space; kept so old configs still load)
+    lift_duration_s: float = 3.0  # time to retreat from the grasp back to the approach pose
+    grasp_side_m: float = 0.0  # shift the grasp sideways along the shelf, in metres (+ = robot's left)
+    retract_after_lift: bool = False  # after LIFT, slide the hand (and the object) straight back out of the shelf by retract_m
 
 
 
@@ -225,21 +230,26 @@ class G1LeftArmController:
             self.reset()
             raise ValueError("Pickup requires a finite world XYZ point")
         yaw = self._pickup_world.new_tensor(facing_yaw)
-        self._grasp_quat = quat_from_euler_xyz(yaw.new_tensor(torch.pi / 2), yaw.new_zeros(()), yaw)
-        self._grasp_offset = self._pickup_world.new_tensor((0.185, -0.025, 0.0))
+        self._grasp_quat = quat_from_euler_xyz(yaw.new_tensor(torch.pi / 2), yaw.new_tensor(self.cfg.grasp_pitch_rad), yaw)
+        self._grasp_offset = self._pickup_world.new_tensor((0.13, 0.0, 0.0))  # grasp point in the palm, centred across the hand
         # Keep the wrist-link -> virtual TCP transform above unchanged. Apply
         # clearance ONLY to the world-space target to avoid double offsets.
         approach_forward = torch.stack((torch.cos(yaw), torch.sin(yaw), yaw.new_zeros(())))
+        self._approach_forward = approach_forward  # used to pull the fruit back out of the shelf during LIFT
         up = self._pickup_world.new_tensor((0.0, 0.0, 1.0))
+        left = torch.stack((-torch.sin(yaw), torch.cos(yaw), yaw.new_zeros(())))  # robot's left when facing the shelf
         self.grasp_target_w = (
             self._pickup_world - self.cfg.grasp_retreat_m * approach_forward
             + self.cfg.grasp_height_m * up
+            + self.cfg.grasp_side_m * left
         )
         self._approach_world = (
             self.grasp_target_w - self.cfg.approach_retreat_m * approach_forward
             + self.cfg.approach_height_m * up
         )
         self._lift_world = None  # Set from measured TCP at the end of CLOSE.
+        self._sag_bias = self._pickup_world.new_zeros(7)
+        self._q_approach = None  # joint pose at the end of APPROACH; LIFT retreats back to it
         self._close_hold_q = None
         print(
             '[GRASP TARGET] object XYZ=' + str(self._pickup_world.detach().cpu().tolist())
@@ -395,11 +405,20 @@ class G1LeftArmController:
         lever = point - self.robot.data.body_com_pos_w[self.env_id, self.wrist_id]
         angular = jacobian[3:, :]
         linear = jacobian[:3, :] + torch.cross(angular.T, lever.expand(7, -1), dim=-1).T
-        orientation_weight = 0.18
+        orientation_weight = 0.6  # hold the hand angle firmly so it doesn't twist on the way down (was 0.18)
         task_jacobian = torch.cat((linear, orientation_weight * angular), dim=0)
         error = torch.cat((pos_error[0], orientation_weight * rot_error[0]))
         damping = (self.cfg.damping ** 2) * torch.eye(6, device=self.device, dtype=self.dtype)
         dq = task_jacobian.T @ torch.linalg.solve(task_jacobian @ task_jacobian.T + damping, error)
+        # a joint already commanded to its limit can't give any more. Without this the IK keeps asking
+        # wrist_roll for roll it can't deliver, so the hand rolls thumb-side down on the way in and the
+        # thumb hits the apple first. Solve again without the stuck joints so the others take over.
+        lower, upper = self._limits()
+        stuck = (((self._last_command >= upper - 0.02) & (dq > 0))
+                 | ((self._last_command <= lower + 0.02) & (dq < 0)))
+        if bool(stuck.any()) and not bool(stuck.all()):
+            free_jacobian = task_jacobian * (~stuck).to(task_jacobian.dtype)  # zero the stuck joints' columns
+            dq = free_jacobian.T @ torch.linalg.solve(free_jacobian @ free_jacobian.T + damping, error)
         # 7 joints for a 6D task: try to move away from the torso in the
         # damped null space, while preserving the hand task as much as possible.
         clearance, clearance_grad, _ = self._torso_clearance(jacobians)
@@ -421,10 +440,15 @@ class G1LeftArmController:
                     dq = dq + (direction / direction_norm) * (
                         self.cfg.max_speed_rad_s * dt * self.cfg.avoidance_share * strength
                     )
-        desired = self._last_command + 0.2 * dq.clamp(-0.15, 0.15)
-        q = self.arm_q()
-        # build on the last command so gravity can't pull it down; cap at 0.15 rad past the real arm so it can't shove
-        desired = self._clip(torch.maximum(q - 0.15, torch.minimum(q + 0.15, desired)))
+        # step from where the arm really is (fast, steady tracking), plus a slowly built-up bias that
+        # cancels the gravity sag. The bias is capped at 0.15 rad so the arm can't shove when blocked.
+        # only build the sag correction up while the hand is close to its target. If it's far off
+        # (blocked, or a joint at its limit) let it fade instead, otherwise it winds up and throws the arm around.
+        if pos_error.norm().item() < 0.08:  # bigger than the normal ~4 cm sag, much smaller than a runaway
+            self._sag_bias = (self._sag_bias + 0.02 * dq).clamp(-0.15, 0.15)
+        else:
+            self._sag_bias = self._sag_bias * 0.95
+        desired = self._clip(self.arm_q() + dq.clamp(-0.15, 0.15) + self._sag_bias)
         max_delta = self.cfg.max_speed_rad_s * dt
         cmd = self._clip(self._last_command + (desired - self._last_command).clamp(-max_delta, max_delta))
         return cmd, pos_error.norm().item(), rot_error.norm().item()
@@ -465,15 +489,56 @@ class G1LeftArmController:
             cmd = self._close_hold_q.clone()
             if self.elapsed >= self.cfg.close_hold_s:
                 point, _ = self.grasp_pose_w()
-                self._lift_world = point.detach().clone() + point.new_tensor((0.0, 0.0, self.cfg.lift_m))
+                self._lift_world = (point.detach().clone() + point.new_tensor((0.0, 0.0, self.cfg.lift_m))
+                                    - self.cfg.lift_back_m * self._approach_forward)
                 self._phase_xyz_w = point.detach().clone()
                 self._enter(Phase.LIFT)
             return self.joint_ids, cmd, self.phase
 
+        if self.phase == Phase.LIFT:
+            # Retreat the way we came in: move the joints back to the pose recorded at the end of APPROACH
+            # (above and behind the fruit). Cartesian IK here pulled a stretched-out arm into its joint
+            # limits and diverged; interpolating between two poses the arm has already been in can't.
+            goal_q = self._q_approach if self._q_approach is not None else PRE_GRASP.to(self._last_command)
+            if self.elapsed <= 1.5 * dt:
+                # start from the last command, not the measured joints, so the arm doesn't drop
+                # (the measured joints sit a few cm below the command because of gravity sag)
+                self._phase_start = self._last_command.clone()
+            cmd = self._smooth_command(goal_q, self.cfg.lift_duration_s, dt)
+            self._last_command = cmd.clone()
+            point, _ = self.grasp_pose_w()
+            self.tracking_error = (float((point - self._approach_world).norm().item()), 0.0)
+            # finish when the arm has actually got back to the approach pose (or give it 3 s extra at most)
+            reached = bool(((self.arm_q() - goal_q).abs() < self.cfg.joint_tolerance_rad).all())
+            if (self.elapsed >= self.cfg.lift_duration_s and reached) or self.elapsed >= self.cfg.lift_duration_s + 3.0:
+                self._enter(Phase.RETRACT if self.cfg.retract_after_lift else Phase.DONE)
+            return self.joint_ids, cmd, self.phase
+
+        if self.phase == Phase.RETRACT:
+            # slide the hand straight back toward the robot, out of the shelf, keeping its height and angle
+            if self.elapsed <= 1.5 * dt:
+                self._phase_xyz_w = self.grasp_pose_w()[0].detach().clone()
+                # start the sag correction at the current sag, so the arm doesn't jump or drop
+                self._sag_bias = (self._last_command - self.arm_q()).clamp(-0.15, 0.15)
+            goal = self._approach_world - self.cfg.retract_m * self._approach_forward
+            u = min(1.0, self.elapsed / self.cfg.return_duration_s)
+            xyz = torch.lerp(self._phase_xyz_w, goal, u * u * (3.0 - 2.0 * u))
+            cmd, position_error, rotation_error = self._pickup_ik(xyz, self._grasp_quat, dt)
+            self.tracking_error = (position_error, rotation_error)
+            if not bool(torch.isfinite(cmd).all()):
+                return self.joint_ids, self._fail("Non-finite RETRACT command"), self.phase
+            cmd, safe = self._safe_pickup_command(cmd, self.robot.root_physx_view.get_jacobians())
+            if not safe:
+                return self.joint_ids, cmd, self.phase
+            self._last_command = cmd
+            if u == 1.0 and (position_error < 0.03 or self.elapsed >= self.cfg.return_duration_s + 3.0):
+                self._enter(Phase.DONE)
+            return self.joint_ids, cmd, self.phase
+
         goal, duration, next_phase = {
             Phase.APPROACH: (self._approach_world, 3.0, Phase.REACH),
-            Phase.REACH: (self.grasp_target_w, 1.5, Phase.CLOSE),
-            Phase.LIFT: (self._lift_world, 2.0, Phase.DONE),
+            Phase.REACH: (self.grasp_target_w, 3.0, Phase.CLOSE),  # slow drop so the arm doesn't lag and swing
+            Phase.LIFT: (self._lift_world, 3.5, Phase.DONE),  # slow lift, the fruit's weight makes fast lifts sway
         }[self.phase]
         u = min(1.0, self.elapsed / duration)
         blend = u * u * (3.0 - 2.0 * u)
@@ -494,6 +559,8 @@ class G1LeftArmController:
         self.stable = self.stable + dt if u == 1.0 and close_enough else 0.0
         if self.stable >= self.cfg.settle_s:
             self._phase_xyz_w, _ = self.grasp_pose_w()
+            if next_phase == Phase.REACH:
+                self._q_approach = self._last_command.clone()  # remember this pose to retreat to after the grasp
             if next_phase == Phase.CLOSE:
                 self._close_hold_q = self._last_command.clone()
             self._enter(next_phase)

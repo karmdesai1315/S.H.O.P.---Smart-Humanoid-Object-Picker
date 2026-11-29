@@ -147,7 +147,7 @@ class BananaPickup:
         # The manipulation controller lives alongside unitree_rl_lab in the SHOP checkout.
         sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
         try:
-            from manipulation.g1_arm_isaaclab_self_collision_protection import ArmConfig, G1LeftArmController, Phase
+            from manipulation.g1_arm_isaaclab_grasp_clearance import ArmConfig, G1LeftArmController, Phase
         finally:
             sys.path.pop(0)
         self.Phase = Phase

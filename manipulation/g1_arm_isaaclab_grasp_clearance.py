@@ -220,7 +220,7 @@ class G1LeftArmController:
         self._close_hold_q = None
         self._enter(Phase.IDLE)
 
-    def start_pickup(self, target_xyz_w, facing_yaw):
+    def start_pickup(self, target_xyz_w, facing_yaw, *, verbose=True):
         """Approach a shelf object with the Inspire grasp center in world coordinates."""
         from isaaclab.utils.math import quat_from_euler_xyz
 
@@ -251,11 +251,12 @@ class G1LeftArmController:
         self._sag_bias = self._pickup_world.new_zeros(7)
         self._q_approach = None  # joint pose at the end of APPROACH; LIFT retreats back to it
         self._close_hold_q = None
-        print(
-            '[GRASP TARGET] object XYZ=' + str(self._pickup_world.detach().cpu().tolist())
-            + ' -> offset TCP XYZ=' + str(self.grasp_target_w.detach().cpu().tolist())
-            + ' -> approach XYZ=' + str(self._approach_world.detach().cpu().tolist())
-        )
+        if verbose:
+            print(
+                '[GRASP TARGET] object XYZ=' + str(self._pickup_world.detach().cpu().tolist())
+                + ' -> offset TCP XYZ=' + str(self.grasp_target_w.detach().cpu().tolist())
+                + ' -> approach XYZ=' + str(self._approach_world.detach().cpu().tolist())
+            )
         # Start with a JOINT-space PRE_GRASP waypoint. The camera-based
         # approach interpolation begins only after that waypoint is reached.
         pre = PRE_GRASP.to(device=self.device, dtype=self.dtype)
@@ -284,7 +285,7 @@ class G1LeftArmController:
     def finger_closure(self):
         if self.phase == Phase.CLOSE:
             return min(1.0, self.elapsed / 1.0)
-        return float(self.phase in (Phase.LIFT, Phase.DONE))
+        return float(self.phase in (Phase.LIFT, Phase.RETRACT, Phase.DONE))
 
     def _body_linear_jacobian(self, body_id, jacobians):
         """World-frame derivative of a body LINK origin wrt the seven left-arm joints.

@@ -65,7 +65,6 @@ simulation_app = AppLauncher(args).app
 
 import cv2
 import gymnasium as gym
-import numpy as np
 import torch
 from rsl_rl.runners import OnPolicyRunner
 from ultralytics import YOLO
@@ -73,11 +72,10 @@ from ultralytics import YOLO
 import isaaclab_tasks  # noqa: F401
 import unitree_rl_lab.tasks  # noqa: F401
 from isaaclab.utils.assets import retrieve_file_path
-from isaaclab.utils.math import quat_apply
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from unitree_rl_lab.assets.robots.unitree import INSPIRE_LEFT_GRASP
 from unitree_rl_lab.utils.parser_cfg import parse_env_cfg
-from shop_aisle_playback import run_fixed_base_pickup, walk_to_detection
+from shop_aisle_playback import detection_xyz, run_fixed_base_pickup, walk_to_detection
 
 TASK = "Unitree-G1-29dof-Velocity"
 TARGET_SAMPLES = 2  # lock the target on the first detection with valid depth
@@ -85,56 +83,6 @@ TARGET_SPREAD_M = 0.15
 SETTLE_SECONDS = 0.5
 # Stop in the aisle in front of the object instead of walking straight at it (it sits inside the shelf).
 APPROACH_STOP_M = 0.20  # how close to the approach spot counts as "there"
-
-
-def detection_xyz(camera_data, result, max_depth=6.0):
-    """Localize the highest-confidence detection with usable aligned depth."""
-    if result.boxes is None:
-        return None
-
-    depth = camera_data.output["distance_to_image_plane"][0].squeeze(-1)
-    depth = depth.cpu().numpy()
-    height, width = depth.shape
-    intrinsics = camera_data.intrinsic_matrices[0]
-    polygons = result.masks.xy if result.masks is not None else None
-    for index in result.boxes.conf.argsort(descending=True).tolist():
-        if polygons is not None:
-            mask = np.zeros(depth.shape, dtype=np.uint8)
-            polygon = np.rint(polygons[index]).astype(np.int32)
-            if len(polygon) < 3:
-                continue
-            cv2.fillPoly(mask, [polygon], 1)
-            # Exclude edge pixels where depth can belong to the background.
-            inner_mask = cv2.erode(mask, np.ones((3, 3), dtype=np.uint8))
-            region = inner_mask if inner_mask.any() else mask
-        else:
-            # Box-only weights can use the central 40% of the detection.
-            x1, y1, x2, y2 = result.boxes.xyxy[index].tolist()
-            left = max(0, int(x1 + 0.3 * (x2 - x1)))
-            right = min(width, math.ceil(x2 - 0.3 * (x2 - x1)))
-            top = max(0, int(y1 + 0.3 * (y2 - y1)))
-            bottom = min(height, math.ceil(y2 - 0.3 * (y2 - y1)))
-            region = np.zeros(depth.shape, dtype=bool)
-            region[top:bottom, left:right] = True
-
-        rows, cols = np.nonzero(region & np.isfinite(depth) & (depth > 0.1) & (depth < max_depth))
-        if len(rows) < 3:
-            continue
-        values = depth[rows, cols]
-        z = float(np.median(values))
-        u = float(np.median(cols))
-        v = float(np.median(rows))
-        # ROS camera coordinates use +Z forward, +X right, and +Y down.
-        point_camera = torch.stack(
-            (
-                (u - intrinsics[0, 2]) * z / intrinsics[0, 0],
-                (v - intrinsics[1, 2]) * z / intrinsics[1, 1],
-                intrinsics.new_tensor(z),
-            )
-        )
-        point_world = camera_data.pos_w[:1] + quat_apply(camera_data.quat_w_ros[:1], point_camera.unsqueeze(0))
-        return point_world[0]
-    return None
 
 
 class ObjectPickup:

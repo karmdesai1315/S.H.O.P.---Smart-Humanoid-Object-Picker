@@ -26,7 +26,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self.hold_xy_w = self.target_pos_w.clone()
         self.hold_yaw_w = torch.zeros_like(self.holding, dtype=self.target_pos_w.dtype)
         self._stop_region = None
-        self._turn_only = False
+        self._turn_only = torch.zeros_like(self.holding)
         if cfg.external_target:
             self._target_received = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             self._terminal_yaw = torch.full_like(self.hold_yaw_w, float("nan"))
@@ -46,6 +46,9 @@ class TargetVelocityCommand(UniformVelocityCommand):
 
     @property
     def target_reached(self) -> torch.Tensor:
+        mission = getattr(self._env, "shop_mission", None)
+        if mission is not None:
+            return mission.target_reached()
         if self._stop_region is None:
             return self.target_distance <= self.cfg.stop_distance
         mask, origin, resolution = self._stop_region
@@ -64,6 +67,10 @@ class TargetVelocityCommand(UniformVelocityCommand):
             self.target_pos_w.new_tensor(origin),
             resolution,
         )
+
+    def clear_stop_region(self):
+        """Restore the circular arrival zone when switching to a different goal."""
+        self._stop_region = None
 
     def _root_yaw(self, env_ids):
         w, x, y, z = self.robot.data.root_quat_w[env_ids].unbind(dim=-1)
@@ -111,7 +118,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
             self._target_received[env_ids] = False
             self._terminal_yaw[env_ids] = float("nan")
             self._stop_region = None
-            self._turn_only = False
+            self._turn_only[env_ids] = False
             self.target_pos_w[env_ids] = self.robot.data.root_pos_w[env_ids, :2]
         elif self.cfg.target_xy is not None:
             # Pinpoint target relative to each environment's origin.
@@ -155,7 +162,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self._target_received[env_ids] = True
         self._terminal_yaw[env_ids] = float("nan") if terminal_yaw is None else terminal_yaw
         self.holding[env_ids] = False
-        self._turn_only = turn_only
+        self._turn_only[env_ids] = turn_only
 
     def hold_position(self, env_ids) -> None:
         """Latch the robot's pickup stance independently of the observed object."""
@@ -193,7 +200,7 @@ class TargetVelocityCommand(UniformVelocityCommand):
             self._update_target_yaw(slice(None))
             # walk forward at lin_vel_x while turning toward the target, stop inside the stop zone
             reached = self.target_reached
-            forward = ~reached & (not self._turn_only)
+            forward = ~reached & ~self._turn_only
             if self.cfg.external_target:
                 # Turn before driving into a new waypoint; preserve the training command distribution.
                 yaw = self._root_yaw(slice(None))

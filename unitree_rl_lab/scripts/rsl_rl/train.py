@@ -46,6 +46,11 @@ parser.add_argument("--pickup_balance", action="store_true", help="Fine-tune G1 
 parser.add_argument("--pickup_trace", type=pathlib.Path, help="Successful fixed-base pickup trace from play_yolo.py.")
 parser.add_argument("--pickup_drift_weight", type=float, default=-0.5, help="Pickup-only drift penalty weight.")
 parser.add_argument("--inspire_urdf", help="Path to the G1 Inspire DFQ URDF for balance fine-tuning.")
+parser.add_argument("--shop_mission", action="store_true", help="Fine-tune the G1 on the full apple round trip.")
+parser.add_argument("--shop_smoke_steps", type=int, default=0, help="Run checkpoint-only SHOP playback for up to N steps.")
+parser.add_argument("--shop_yolo_model", default="yolov8n-seg.pt", help="YOLO segmentation weights for SHOP.")
+parser.add_argument("--shop_conf", type=float, default=0.25, help="Minimum confidence for the SHOP apple detector.")
+parser.add_argument("--shop_detect_every", type=int, default=5, help="SHOP detection interval in control steps.")
 parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
@@ -62,9 +67,19 @@ if args_cli.pickup_balance:
         parser.error("--pickup_drift_weight must be finite and negative")
 elif args_cli.pickup_trace:
     parser.error("--pickup_trace requires --pickup_balance")
+if args_cli.shop_mission:
+    if args_cli.task != "Unitree-G1-29dof-Velocity" or not args_cli.checkpoint:
+        parser.error("--shop_mission requires the G1 velocity task and --checkpoint")
+    if args_cli.pickup_balance:
+        parser.error("--shop_mission and --pickup_balance are separate training modes")
+    if (args_cli.shop_smoke_steps < 0 or args_cli.shop_detect_every < 1
+            or not 0 < args_cli.shop_conf <= 1):
+        parser.error("Invalid SHOP smoke steps, detection interval, or confidence")
+elif args_cli.shop_smoke_steps:
+    parser.error("--shop_smoke_steps requires --shop_mission")
 
 # always enable cameras to record video
-if args_cli.video:
+if args_cli.video or args_cli.shop_mission:
     args_cli.enable_cameras = True
 
 # clear out sys.argv for Hydra
@@ -186,7 +201,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         log_dir += f"_{agent_cfg.run_name}"
     log_dir = os.path.join(log_root_path, log_dir)
 
-    if args_cli.pickup_balance:
+    if args_cli.shop_mission:
+        from shop_mission import ShopMission, configure_mission, smoke_rollout
+
+        if args_cli.num_envs is None:
+            env_cfg.scene.num_envs = 1 if args_cli.shop_smoke_steps else 8
+        resume_path = retrieve_file_path(args_cli.checkpoint)
+        configure_mission(env_cfg, resume_path, args_cli.inspire_urdf)
+        # Keep round-trip rewards relevant over several seconds of control ticks.
+        agent_cfg.algorithm.gamma = 0.997
+    elif args_cli.pickup_balance:
         resume_path = retrieve_file_path(args_cli.checkpoint)
         env_cfg.enable_inspire(
             args_cli.inspire_urdf,
@@ -199,6 +223,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
+    if args_cli.shop_mission:
+        mission = ShopMission(
+            env.unwrapped, env_cfg.scene.robot.spawn.asset_path,
+            args_cli.shop_yolo_model, args_cli.shop_conf, args_cli.shop_detect_every,
+        )
+        env.unwrapped.shop_mission = mission
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
@@ -224,7 +254,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # write git state to logs
     runner.add_git_repo_to_log(__file__)
     # load the checkpoint
-    if args_cli.pickup_balance or agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
+    if args_cli.shop_mission:
+        print(f"[SHOP] Warm-starting weights from: {resume_path}")
+        runner.load(resume_path, load_optimizer=False)
+        if args_cli.shop_smoke_steps:
+            try:
+                smoke_rollout(env, runner, mission, args_cli.shop_smoke_steps)
+            finally:
+                env.close()
+            return
+    elif args_cli.pickup_balance or agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation":
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner.load(resume_path)
@@ -232,7 +271,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-    if not args_cli.pickup_balance:
+    if not (args_cli.pickup_balance or args_cli.shop_mission):
         export_deploy_cfg(env.unwrapped, log_dir)
     # copy the environment configuration file to the log directory
     shutil.copy(
@@ -241,7 +280,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
 
     # run training
-    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not args_cli.shop_mission)
 
     # close the simulator
     env.close()

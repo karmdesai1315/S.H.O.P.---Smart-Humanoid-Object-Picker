@@ -17,6 +17,57 @@ SETTLE_SECONDS = 0.5
 APPROACH_STOP_M = 0.20
 
 
+def detection_xyz(camera_data, result, max_depth=6.0, env_id=0):
+    """Localize the highest-confidence detection with usable aligned depth."""
+    if result.boxes is None:
+        return None
+
+    depth = camera_data.output["distance_to_image_plane"][env_id].squeeze(-1)
+    depth = depth.cpu().numpy()
+    height, width = depth.shape
+    intrinsics = camera_data.intrinsic_matrices[env_id]
+    polygons = result.masks.xy if result.masks is not None else None
+    for index in result.boxes.conf.argsort(descending=True).tolist():
+        if polygons is not None:
+            mask = np.zeros(depth.shape, dtype=np.uint8)
+            polygon = np.rint(polygons[index]).astype(np.int32)
+            if len(polygon) < 3:
+                continue
+            cv2.fillPoly(mask, [polygon], 1)
+            # Exclude edge pixels where depth can belong to the background.
+            inner_mask = cv2.erode(mask, np.ones((3, 3), dtype=np.uint8))
+            region = inner_mask if inner_mask.any() else mask
+        else:
+            # Box-only weights can use the central 40% of the detection.
+            x1, y1, x2, y2 = result.boxes.xyxy[index].tolist()
+            left = max(0, int(x1 + 0.3 * (x2 - x1)))
+            right = min(width, math.ceil(x2 - 0.3 * (x2 - x1)))
+            top = max(0, int(y1 + 0.3 * (y2 - y1)))
+            bottom = min(height, math.ceil(y2 - 0.3 * (y2 - y1)))
+            region = np.zeros(depth.shape, dtype=bool)
+            region[top:bottom, left:right] = True
+
+        rows, cols = np.nonzero(region & np.isfinite(depth) & (depth > 0.1) & (depth < max_depth))
+        if len(rows) < 3:
+            continue
+        values = depth[rows, cols]
+        z = float(np.median(values))
+        u = float(np.median(cols))
+        v = float(np.median(rows))
+        # ROS camera coordinates use +Z forward, +X right, and +Y down.
+        point_camera = torch.stack(
+            (
+                (u - intrinsics[0, 2]) * z / intrinsics[0, 0],
+                (v - intrinsics[1, 2]) * z / intrinsics[1, 1],
+                intrinsics.new_tensor(z),
+            )
+        )
+        point_world = camera_data.pos_w[env_id:env_id + 1] + quat_apply(camera_data.quat_w_ros[env_id:env_id + 1], point_camera.unsqueeze(0))
+        return point_world[0]
+    return None
+
+
+
 @torch.inference_mode()
 def run_fixed_base_pickup(env, pickup_factory, heading, args, simulation_app):
     """Run one physical grasp with the pelvis locked and no walking policy."""
@@ -70,7 +121,8 @@ def run_fixed_base_pickup(env, pickup_factory, heading, args, simulation_app):
 
 
 def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simulation_app, detection_xyz,
-                      *, grasp_height=0.0, approach_height=APPROACH_Z, grasp_retreat=0.0, approach_retreat=0.0):
+                      *, grasp_height=0.0, approach_height=APPROACH_Z, grasp_retreat=0.0, approach_retreat=0.0,
+                      stance_lift_m=None, return_home=False):
     """Acquire a stationary world target and let Stage 1 track it."""
     scene = env.unwrapped.scene
     camera = scene["head_camera"]
@@ -78,6 +130,10 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
     command = env.unwrapped.command_manager.get_term("base_velocity")
     original_stop = command.cfg.stop_distance
     dt = env.unwrapped.step_dt
+    home = robot.data.root_pos_w[0, :2].clone()
+    return_phase = None
+    return_settle = 0.0
+    lost_time = 0.0
     origin = scene.env_origins[0].cpu().numpy()
     floor_z = float(origin[2])
     reach = None
@@ -136,11 +192,45 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                 arrived = False
                 facing = False
                 approach_time = 0.0
+                return_phase = None
+                return_settle = lost_time = 0.0
+                home = robot.data.default_root_state[0, :2] + scene.env_origins[0, :2]
                 command.cfg.stop_distance = original_stop
                 last_detection_frame = -1
                 if pickup is not None:
                     pickup.reset()
                 print(f"[AISLE] Episode reset. Looking for {args.target} again.")
+                continue
+
+            if return_home and pickup is not None and pickup.result_printed:
+                if return_phase is None:
+                    if pickup.lift_hold < 0.4:
+                        raise RuntimeError("Floating-base pickup failed before return")
+                    command.clear_stop_region()
+                    command.cfg.stop_distance = 0.20
+                    command.set_target_xy([0], home, turn_only=True)
+                    return_phase = "turn"
+                    print("[SHOP] Lift and retract verified. Turning toward the start.")
+                held = pickup.has_payload()
+                lost_time = 0.0 if held else lost_time + dt
+                if lost_time >= 0.15:
+                    raise RuntimeError("Apple dropped during return")
+                speed = robot.data.root_lin_vel_w[0, :2].norm().item()
+                yaw_rate = robot.data.root_ang_vel_w[0, 2].abs().item()
+                stopped = speed < 0.05 and yaw_rate < 0.3
+                if return_phase == "turn":
+                    aligned = command.metrics["target_yaw_error"][0].abs().item() < math.radians(20)
+                    return_settle = return_settle + dt if stopped and aligned else 0.0
+                    if return_settle >= SETTLE_SECONDS:
+                        command.set_target_xy([0], home)
+                        return_phase = "walk"
+                        return_settle = 0.0
+                else:
+                    arrived_home = command.target_reached[0].item()
+                    return_settle = return_settle + dt if stopped and arrived_home and held else 0.0
+                    if return_settle >= SETTLE_SECONDS:
+                        print("[SHOP] Delivered the apple to the start.")
+                        return
                 continue
 
             close_to_goal = goal is not None and command.target_distance[0].item() < 0.65
@@ -187,7 +277,8 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                         region = build_stance_region(
                             reach, point_w, approach.cpu().numpy(), floor_z,
                             world_to_heading @ (torso_xyz - np.r_[root_xy, floor_z]),
-                            world_to_heading @ torso_basis, aisle_bounds, pickup.arm.cfg.lift_m, obstacle,
+                            world_to_heading @ torso_basis, aisle_bounds,
+                            pickup.arm.cfg.lift_m if stance_lift_m is None else stance_lift_m, obstacle,
                             grasp_height=grasp_height, approach_height=approach_height,
                             grasp_retreat=grasp_retreat, approach_retreat=approach_retreat,
                         )

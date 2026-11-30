@@ -378,8 +378,11 @@ class PickupJointPositionAction(mdp.JointPositionAction):
             )
             self._asset.set_joint_position_target(targets, joint_ids=self._arm_ids)
             self._asset.set_joint_position_target(self._finger_targets, joint_ids=self._finger_ids)
-        elif self.active[0]:
-            self._asset.set_joint_position_target(self._arm_targets, joint_ids=self._arm_ids)
+        else:
+            targets = torch.where(
+                self.active.unsqueeze(1), self._arm_targets, self.processed_actions[:, self._arm_columns]
+            )
+            self._asset.set_joint_position_target(targets, joint_ids=self._arm_ids)
 
     def reset(self, env_ids=None):
         super().reset(env_ids)

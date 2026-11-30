@@ -101,6 +101,8 @@ class FruitPickup:
     def __init__(self, env, args, env_id=0, *, verbose=True):
         self.args = args
         self.env_id = env_id
+        # Isaac Lab wants env_ids as a tensor when joint_ids are also given (a plain list crashes)
+        self.env_ids = torch.tensor([env_id], device=env.device)
         self.verbose = verbose
         self.Phase = Phase
         self.arm_module = sys.modules[G1LeftArmController.__module__]
@@ -332,7 +334,7 @@ class FruitPickup:
 
     def step(self, dt):
         if self.start_height is None:
-            self.robot.set_joint_position_target(self.closed * 0.0, joint_ids=self.finger_ids, env_ids=[self.env_id])
+            self.robot.set_joint_position_target(self.closed * 0.0, joint_ids=self.finger_ids, env_ids=self.env_ids)
             return
 
         phase_before = self.arm.phase
@@ -377,7 +379,7 @@ class FruitPickup:
         # All digits start open. During CLOSE, each digit advances until its
         # own persistent contact or the conservative closure cap.
         self.robot.set_joint_position_target(self.closed * self.close_fraction,
-                                             joint_ids=self.finger_ids, env_ids=[self.env_id])
+                                             joint_ids=self.finger_ids, env_ids=self.env_ids)
         drift = (self.robot.data.root_pos_w[self.env_id, :2] - self.command.hold_xy_w[self.env_id]).norm()
         self.peak_drift = torch.maximum(self.peak_drift, drift)
         if phase != phase_before:

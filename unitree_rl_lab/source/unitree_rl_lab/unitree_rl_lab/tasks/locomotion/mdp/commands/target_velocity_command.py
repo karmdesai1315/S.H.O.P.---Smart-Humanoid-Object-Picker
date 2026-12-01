@@ -150,7 +150,8 @@ class TargetVelocityCommand(UniformVelocityCommand):
         self.vel_command_b[env_ids] = 0.0
         if self.cfg.yaw_gain is not None:
             self._update_target_yaw(env_ids, reset=True)
-            self.vel_command_b[env_ids, 0] = self.cfg.ranges.lin_vel_x[1]  # walk forward from the start
+            if not self.cfg.external_target:
+                self.vel_command_b[env_ids, 0] = self.cfg.ranges.lin_vel_x[1]
         elif self.cfg.fixed_forward_distance is not None:
             self.vel_command_b[env_ids, 0] = self.cfg.ranges.lin_vel_x[1]
 
@@ -207,6 +208,8 @@ class TargetVelocityCommand(UniformVelocityCommand):
                 heading_error = (self.target_bearing_w - yaw + math.pi) % math.tau - math.pi
                 forward = forward & (~torch.isfinite(self._terminal_yaw) | (heading_error.abs() < math.radians(25)))
             self.vel_command_b[:, 0] = forward * self.cfg.ranges.lin_vel_x[1]
+            if self.cfg.stop_yaw_at_target:
+                self.vel_command_b[reached & ~self._turn_only, 2] = 0.0
             if self.cfg.external_target:
                 self.vel_command_b[waiting] = 0.0
             self._apply_hold_command()
@@ -245,10 +248,11 @@ class TargetVelocityCommand(UniformVelocityCommand):
 class TargetVelocityCommandCfg(UniformLevelVelocityCommandCfg):
     class_type: type = TargetVelocityCommand
     external_target: bool = False  # Wait for a world XY target from perception.
+    stop_yaw_at_target: bool = False  # Stop yaw on approach unless an in-place turn is requested.
     target_xy: tuple[float, float] | None = None  # None=random; (x,y)=fixed relative to env origin
     fixed_forward_distance: float | None = None  # metres ahead at reset, with constant forward speed
     target_angle_range: tuple[float, float] = (-math.pi / 6, math.pi / 6)  # radians from reset heading
-    yaw_gain: float | None = None  # Set to use yaw tracking with no XY velocity command.
+    yaw_gain: float | None = None  # Set to steer toward the target while walking forward.
     yaw_deadband: float = math.radians(5.0)
     min_bearing_distance: float = 0.02  # metres
     target_height: float = 0.0  # metres relative to env origin, for pose observation only

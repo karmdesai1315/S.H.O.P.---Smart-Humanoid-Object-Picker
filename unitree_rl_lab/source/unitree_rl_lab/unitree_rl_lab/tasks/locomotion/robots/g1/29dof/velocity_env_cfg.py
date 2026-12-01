@@ -115,14 +115,14 @@ def static_box(prim_name: str, size: tuple, pos: tuple, color: tuple) -> AssetBa
     )
 
 
-def board(side: int, level: int) -> AssetBaseCfg:
+def board(side: int, level: int, length: float = SHELF_LENGTH) -> AssetBaseCfg:
     """One horizontal shelf board. side = +1 (left) or -1 (right)."""
     y = side * (AISLE_HALF_WIDTH + SHELF_DEPTH / 2)
     name = f"{'left' if side > 0 else 'right'}_board_{level}"
     return static_box(
         name,
-        size=(SHELF_LENGTH, SHELF_DEPTH, BOARD_THICKNESS),
-        pos=(SHELF_CENTER_X, y, SHELF_HEIGHTS[level]),
+        size=(length, SHELF_DEPTH, BOARD_THICKNESS),
+        pos=(SHELF_CENTER_X + (length - SHELF_LENGTH) / 2, y, SHELF_HEIGHTS[level]),
         color=SHELF_COLOR,
     )
 

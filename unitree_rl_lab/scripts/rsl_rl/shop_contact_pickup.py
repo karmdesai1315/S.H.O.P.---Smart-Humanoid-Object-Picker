@@ -12,7 +12,7 @@ from unitree_rl_lab.tasks.locomotion import mdp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 try:
-    from manipulation.g1_arm_isaaclab_grasp_clearance import ArmConfig, G1LeftArmController, Phase, PRE_GRASP
+    from manipulation.g1_arm_isaaclab_grasp_clearance import ARM_NAMES, ArmConfig, G1LeftArmController, Phase, PRE_GRASP
 finally:
     sys.path.pop(0)
 

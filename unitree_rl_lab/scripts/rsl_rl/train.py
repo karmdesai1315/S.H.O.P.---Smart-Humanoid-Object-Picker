@@ -45,8 +45,9 @@ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy 
 parser.add_argument("--pickup_balance", action="store_true", help="Fine-tune G1 balance during a recorded reach and lift.")
 parser.add_argument("--pickup_trace", type=pathlib.Path, help="Successful fixed-base pickup trace from play_yolo.py.")
 parser.add_argument("--pickup_drift_weight", type=float, default=-0.5, help="Pickup-only drift penalty weight.")
-parser.add_argument("--inspire_urdf", help="Path to the G1 Inspire DFQ URDF for balance fine-tuning.")
-parser.add_argument("--shop_mission", action="store_true", help="Fine-tune the G1 on the full apple round trip.")
+parser.add_argument("--inspire_urdf", help="Path to the G1 Inspire DFQ URDF for pickup or SHOP reachability geometry.")
+parser.add_argument("--shop_mission", action="store_true", help="Fine-tune the G1 to walk to the stance strip and face the apple.")
+parser.add_argument("--shop_round_trip", action="store_true", help="Continue the SHOP mission through pickup and delivery.")
 parser.add_argument("--shop_smoke_steps", type=int, default=0, help="Run checkpoint-only SHOP playback for up to N steps.")
 parser.add_argument("--shop_yolo_model", default="yolov8n-seg.pt", help="YOLO segmentation weights for SHOP.")
 parser.add_argument("--shop_conf", type=float, default=0.25, help="Minimum confidence for the SHOP apple detector.")
@@ -75,8 +76,8 @@ if args_cli.shop_mission:
     if (args_cli.shop_smoke_steps < 0 or args_cli.shop_detect_every < 1
             or not 0 < args_cli.shop_conf <= 1):
         parser.error("Invalid SHOP smoke steps, detection interval, or confidence")
-elif args_cli.shop_smoke_steps:
-    parser.error("--shop_smoke_steps requires --shop_mission")
+elif args_cli.shop_smoke_steps or args_cli.shop_round_trip:
+    parser.error("--shop_smoke_steps and --shop_round_trip require --shop_mission")
 
 # always enable cameras to record video
 if args_cli.video or args_cli.shop_mission:
@@ -207,9 +208,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         if args_cli.num_envs is None:
             env_cfg.scene.num_envs = 1 if args_cli.shop_smoke_steps else 8
         resume_path = retrieve_file_path(args_cli.checkpoint)
-        configure_mission(env_cfg, resume_path, args_cli.inspire_urdf)
-        # Keep round-trip rewards relevant over several seconds of control ticks.
-        agent_cfg.algorithm.gamma = 0.997
+        arm_urdf = configure_mission(
+            env_cfg, resume_path, args_cli.inspire_urdf, walk_only=not args_cli.shop_round_trip,
+        )
+        if args_cli.shop_round_trip:
+            # Keep round-trip rewards relevant over several seconds of control ticks.
+            agent_cfg.algorithm.gamma = 0.997
     elif args_cli.pickup_balance:
         resume_path = retrieve_file_path(args_cli.checkpoint)
         env_cfg.enable_inspire(
@@ -225,8 +229,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     if args_cli.shop_mission:
         mission = ShopMission(
-            env.unwrapped, env_cfg.scene.robot.spawn.asset_path,
+            env.unwrapped, arm_urdf,
             args_cli.shop_yolo_model, args_cli.shop_conf, args_cli.shop_detect_every,
+            walk_only=not args_cli.shop_round_trip,
         )
         env.unwrapped.shop_mission = mission
 
@@ -280,7 +285,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
 
     # run training
-    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not args_cli.shop_mission)
+    runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not args_cli.shop_round_trip)
 
     # close the simulator
     env.close()

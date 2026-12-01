@@ -1,4 +1,4 @@
-"""Full-episode SHOP training using the existing YOLO and Inspire controllers."""
+"""SHOP training for walking to a reachable stance and for the full apple round trip."""
 
 from collections import Counter, deque
 from importlib import import_module
@@ -9,29 +9,54 @@ import torch
 from isaaclab.managers import EventTermCfg, RewardTermCfg, TerminationTermCfg
 from isaaclab.utils.math import quat_apply
 from ultralytics import YOLO
+from unitree_rl_lab.assets.robots.unitree import g1_inspire_cfg
 
 from shop_affordance import ReachabilityMap, build_stance_region, yaw_rotation
 from shop_aisle_playback import SETTLE_SECONDS, TARGET_SPREAD_M, detection_xyz
 from shop_contact_pickup import (
-    FruitPickup, Phase, PRE_GRASP, STANCE_LIFT_M, STANCE_PARAMETERS,
+    ARM_NAMES, FruitPickup, Phase, PRE_GRASP, STANCE_LIFT_M, STANCE_PARAMETERS,
     configure_contact_grasp, contact_training_options,
 )
 
 SCAN, WALK, FACE, GRASP, RETRACT, TURN_HOME, RETURN = range(7)
 HOME_RADIUS = 0.20
+WALK_APPLE_X = 3.0
 MILESTONES = {"stance": 5.0, "lift": 15.0, "delivery": 40.0, "drop": -50.0}
 
 
-def configure_mission(cfg, checkpoint, urdf):
-    """Replace the training scene with deterministic copies of the playback aisle."""
+def configure_mission(cfg, checkpoint, urdf, *, walk_only):
+    """Add the aisle and configure the requested SHOP training phases."""
     module = import_module("unitree_rl_lab.tasks.locomotion.robots.g1.29dof.velocity_env_cfg")
     num_envs = cfg.scene.num_envs
+    episode_length = cfg.episode_length_s
+    push_robot = cfg.events.push_robot
+    yaw_gain = cfg.commands.base_velocity.yaw_gain
+    arm_urdf = g1_inspire_cfg(urdf).spawn.asset_path
     module.RobotPlayEnvCfg.enable_aisle(cfg)
     cfg.scene.num_envs = num_envs
     cfg.scene.replicate_physics = False  # Separate collision groups for each aisle's assets.
-    cfg.enable_inspire(urdf, checkpoint)
     cfg.scene.contact_forces.prim_path = "{ENV_REGEX_NS}/Robot/.*"
     cfg.commands.base_velocity.debug_vis = False
+    cfg.commands.base_velocity.ranges.lin_vel_x = (0.5, 0.5)
+    cfg.events.reset_shop_mission = EventTermCfg(func=reset_mission, mode="reset")
+    cfg.terminations.shop_end = TerminationTermCfg(func=update_mission)
+    # Keep the walking reward parameters and use the planned strip as the stop zone.
+    cfg.rewards.target_distance.func = target_distance_reward
+    cfg.rewards.target_stop.func = target_stop_reward
+    cfg.rewards.target_heading.func = target_heading_reward
+    if walk_only:
+        # Extend the middle shelf so the apple has support on both sides of x=3 m.
+        cfg.scene.left_board_1 = module.board(+1, 1, length=3.0)
+        cfg.scene.target_object = module.grocery_item("TargetApple", "013_apple.usd", +1, 1, WALK_APPLE_X)
+        cfg.episode_length_s = episode_length
+        cfg.events.push_robot = push_robot
+        cfg.commands.base_velocity.yaw_gain = yaw_gain
+        cfg.commands.base_velocity.stop_yaw_at_target = True
+        cfg.rewards.gait.params["use_target_distance"] = False
+        return arm_urdf
+
+    # Keep manipulation and the full-mission overrides available for round-trip training.
+    cfg.enable_inspire(arm_urdf, checkpoint)
     cfg.commands.base_velocity.stop_distance = HOME_RADIUS
     cfg.episode_length_s = 40.0
     cfg.events.physics_material = None
@@ -39,13 +64,9 @@ def configure_mission(cfg, checkpoint, urdf):
     cfg.events.reset_robot_joints.params["velocity_range"] = (0.0, 0.0)
     cfg.observations.policy.enable_corruption = False
     cfg.rewards.gait.params["use_target_distance"] = False
-    cfg.events.reset_shop_mission = EventTermCfg(func=reset_mission, mode="reset")
     configure_contact_grasp(cfg)
-    cfg.terminations.shop_end = TerminationTermCfg(func=update_mission)
     cfg.terminations.apple_dropped = TerminationTermCfg(func=drop_done)
-    cfg.rewards.target_distance.func = target_distance_reward
-    cfg.rewards.target_stop.func = target_stop_reward
-    cfg.rewards.target_heading.func = target_heading_reward
+    cfg.rewards.target_distance.weight *= 0.6
     cfg.rewards.pickup_drift = RewardTermCfg(func=pickup_stability, weight=-1.5)
     for name, amount in MILESTONES.items():
         setattr(cfg.rewards, f"shop_{name}", RewardTermCfg(
@@ -56,11 +77,13 @@ def configure_mission(cfg, checkpoint, urdf):
         setattr(cfg.rewards, term, RewardTermCfg(func=controlled_joint_cost, weight=old.weight, params={"term": term}))
     cfg.rewards.undesired_contacts.func = body_contact_cost
     # The drop event has its own termination term and penalty.
+    return arm_urdf
 
 
 class ShopMission:
-    def __init__(self, env, urdf, model_path, confidence, detect_every):
+    def __init__(self, env, urdf, model_path, confidence, detect_every, *, walk_only):
         self.env = env
+        self.walk_only = walk_only
         self.robot = env.scene["robot"]
         self.apple = env.scene["target_object"]
         self.camera = env.scene["head_camera"]
@@ -75,21 +98,25 @@ class ShopMission:
         self.confidence = confidence
         self.detect_every = detect_every
         self.tick = 0
-        options = contact_training_options()
-        self.pickups = [FruitPickup(env, options, i, verbose=False) for i in range(self.n)]
-        self.arms = [pickup.arm for pickup in self.pickups]
-        arm_joints = self.arms[0].joint_ids
+        arm_joints = [self.robot.joint_names.index(f"left_{name}_joint") for name in ARM_NAMES]
+        self.torso_id = self.robot.body_names.index("torso_link")
         limits = self.robot.data.soft_joint_pos_limits[0, arm_joints].cpu().numpy()
         self.reach = ReachabilityMap(urdf, [self.robot.joint_names[j] for j in arm_joints],
                                      limits, PRE_GRASP.numpy())
         self.left_arm_ids = arm_joints
-        self.finger_ids = self.pickups[0].finger_ids
-        self.closed = self.pickups[0].closed
         self.contacts = env.scene["contact_forces"]
         self.foot_ids, _ = self.contacts.find_bodies(r".*ankle_roll.*")
-        self.finger_contact_ids, _ = self.contacts.find_bodies(r"L_.*")
-        if len(self.foot_ids) != 2 or not self.finger_contact_ids:
-            raise RuntimeError("SHOP needs two ankle contact bodies and Inspire left finger contact bodies")
+        if len(self.foot_ids) != 2:
+            raise RuntimeError("SHOP needs two ankle contact bodies")
+        if not walk_only:
+            options = contact_training_options()
+            self.pickups = [FruitPickup(env, options, i, verbose=False) for i in range(self.n)]
+            self.arms = [pickup.arm for pickup in self.pickups]
+            self.finger_ids = self.pickups[0].finger_ids
+            self.closed = self.pickups[0].closed
+            self.finger_contact_ids, _ = self.contacts.find_bodies(r"L_.*")
+            if not self.finger_contact_ids:
+                raise RuntimeError("SHOP round trip needs Inspire left finger contact bodies")
         self.origins = env.scene.env_origins.cpu().numpy()
         self.samples = [deque(maxlen=2) for _ in range(self.n)]
         self.regions = [None] * self.n
@@ -116,10 +143,12 @@ class ShopMission:
         self.failed[ids] = False
         for event in self.events.values():
             event[ids] = False
-        finger_targets = self.closed.new_zeros((len(ids), len(self.finger_ids)))
-        self.robot.set_joint_position_target(finger_targets, joint_ids=self.finger_ids, env_ids=ids)
+        if not self.walk_only:
+            finger_targets = self.closed.new_zeros((len(ids), len(self.finger_ids)))
+            self.robot.set_joint_position_target(finger_targets, joint_ids=self.finger_ids, env_ids=ids)
         for i in ids.tolist():
-            self.pickups[i].reset()
+            if not self.walk_only:
+                self.pickups[i].reset()
             self.samples[i].clear()
             self.regions[i] = self.stop_centers[i] = self.fresh_refinements[i] = None
             self.frame[i] = -1
@@ -145,10 +174,9 @@ class ShopMission:
 
     def _set_stance(self, i, point):
         robot = self.robot
-        arm = self.arms[i]
         origin = self.origins[i]
-        torso_xyz = robot.data.body_link_pos_w[i, arm.torso_id].cpu().numpy()
-        torso_quat = robot.data.body_link_quat_w[i, arm.torso_id]
+        torso_xyz = robot.data.body_link_pos_w[i, self.torso_id].cpu().numpy()
+        torso_quat = robot.data.body_link_quat_w[i, self.torso_id]
         axes = torch.eye(3, device=torso_quat.device, dtype=torso_quat.dtype)
         torso_basis = quat_apply(torso_quat.expand(3, 4), axes).T.cpu().numpy()
         root_xy = robot.data.root_pos_w[i, :2].cpu().numpy()
@@ -177,8 +205,10 @@ class ShopMission:
     def _perceive(self):
         phase = self.phase.tolist()
         nearby = (self.command.target_distance <= 0.65).tolist()
-        active = [i for i, state in enumerate(phase)
-                  if state in (SCAN, FACE) or (state == WALK and nearby[i])]
+        active = [
+            i for i, state in enumerate(phase)
+            if state == SCAN or (not self.walk_only and (state == FACE or (state == WALK and nearby[i])))
+        ]
         if not active:
             return
         data = self.camera.data
@@ -223,10 +253,13 @@ class ShopMission:
         foot_contacts = self.contacts.data.net_forces_w_history[:, :, self.foot_ids].norm(dim=-1)
         two_feet = (foot_contacts.amax(dim=1) > 15.0).all(dim=1)
         stopped = (speed < 0.05) & (yaw_rate < 0.3) & upright & two_feet
+        scan_timeout = (self.phase == SCAN) & (self.phase_time >= 5.0) & ~self.failed
+        self.counts["scan_timeout"] += int(scan_timeout.count_nonzero().item())
+        self.failed |= scan_timeout
+        reached = self.target_reached()
         yaw = self.command._root_yaw(slice(None))
         delta = self.command.target_pos_w - xy
         yaw_err = (torch.atan2(delta[:, 1], delta[:, 0]) - yaw + math.pi).remainder(math.tau) - math.pi
-        reached = self.target_reached()
         phase = self.phase.clone()
         stable = (
             ((phase == WALK) & reached & (speed < 0.08)) |
@@ -243,6 +276,12 @@ class ShopMission:
         ids = ((phase == FACE) & ~reached).nonzero().flatten()
         self.command.set_target_xy(ids, self.approach[ids])
         self._phase(ids, WALK)
+        if self.walk_only:
+            arrived = ready & (phase == FACE)
+            self.counts["stance"] += int(arrived.count_nonzero().item())
+            return self.failed | arrived
+
+        # Round trip continues from the settled stance through grasping and delivery.
         for i in (ready & (phase == FACE)).nonzero().flatten().tolist():
             point = self.fresh_refinements[i]
             if point is None:
@@ -296,9 +335,6 @@ class ShopMission:
                 self._phase([i], RETURN)
             elif phase[i] == RETURN and ready[i] and held:
                 self._mark("delivery", [i])
-        scan_timeout = (self.phase == SCAN) & (self.phase_time >= 5.0) & ~self.failed
-        self.counts["scan_timeout"] += int(scan_timeout.count_nonzero().item())
-        self.failed |= scan_timeout
         return self.failed | self.events["delivery"]
 
 
@@ -328,13 +364,14 @@ def milestone_reward(env, event):
 def target_distance_reward(env, beta, command_name="base_velocity"):
     mission = env.shop_mission
     command = env.command_manager.get_term(command_name)
-    distance = (command.target_distance - HOME_RADIUS).clamp_min(0.0)
+    stop_distance = command.cfg.stop_distance
+    distance = (command.target_distance - stop_distance).clamp_min(0.0)
     xy = mission.robot.data.root_pos_w[:, :2]
     for i in ((mission.phase == WALK) | (mission.phase == FACE)).nonzero().flatten().tolist():
         center_delta = (mission.stop_centers[i] - xy[i]).abs()
         distance[i] = (center_delta - mission.regions[i][2] / 2).clamp_min(0).norm(dim=-1).min()
     distance = torch.where(command.holding, 0.0, distance)
-    return torch.exp(-beta * (distance + HOME_RADIUS).square()) * (mission.phase != SCAN)
+    return torch.exp(-beta * (distance + stop_distance).square()) * (mission.phase != SCAN)
 
 
 def target_stop_reward(env, std, command_name="base_velocity"):
@@ -415,15 +452,18 @@ def smoke_rollout(env, runner, mission, steps):
     obs = env.get_observations()
     if isinstance(obs, tuple):
         obs = obs[0]
+    finish = "stance" if mission.walk_only else "delivery"
     with torch.inference_mode():
         for _ in range(steps):
             obs, reward, _, _ = env.step(policy(obs))
             if not torch.isfinite(reward).all().item():
                 raise RuntimeError("SHOP smoke rollout produced non-finite rewards")
-            if mission.counts["delivery"]:
+            if mission.counts[finish]:
                 break
     print(f"[SHOP SMOKE] {dict(mission.counts)}")
-    required = ("camera_frames", "yolo_hits", "target_locked", "stance", "tactile_contacts", "lift", "carry_ready", "delivery")
+    required = ("camera_frames", "yolo_hits", "target_locked", "stance")
+    if not mission.walk_only:
+        required += ("tactile_contacts", "lift", "carry_ready", "delivery")
     missing = [name for name in required if not mission.counts[name]]
     if missing:
         raise RuntimeError(f"SHOP smoke did not verify: {', '.join(missing)}")

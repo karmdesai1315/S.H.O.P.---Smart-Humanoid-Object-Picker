@@ -207,7 +207,13 @@ class TargetVelocityCommand(UniformVelocityCommand):
                 yaw = self._root_yaw(slice(None))
                 heading_error = (self.target_bearing_w - yaw + math.pi) % math.tau - math.pi
                 forward = forward & (~torch.isfinite(self._terminal_yaw) | (heading_error.abs() < math.radians(25)))
-            self.vel_command_b[:, 0] = forward * self.cfg.ranges.lin_vel_x[1]
+            speed = self.cfg.ranges.lin_vel_x[1]
+            if self.cfg.slow_radius > 0.0:
+                # slow down when getting close, instead of full speed right up to the stop zone
+                # (at a fixed 0.5 m/s the robot overshot a small stop zone and walked round in circles)
+                scale = (self.target_distance / self.cfg.slow_radius).clamp(self.cfg.min_forward_speed / speed, 1.0)
+                speed = speed * scale
+            self.vel_command_b[:, 0] = forward * speed
             if self.cfg.stop_yaw_at_target:
                 self.vel_command_b[reached & ~self._turn_only, 2] = 0.0
             if self.cfg.external_target:
@@ -264,5 +270,7 @@ class TargetVelocityCommandCfg(UniformLevelVelocityCommandCfg):
     hold_xy_gain: float = 1.2  # (m/s)/m during pickup
     hold_yaw_gain: float = 1.5  # (rad/s)/rad during pickup
     stop_distance: float = 0.2  # metres
+    slow_radius: float = 0.0  # metres; >0 ramps the forward speed down inside this distance of the target
+    min_forward_speed: float = 0.15  # m/s, slowest speed while ramping down
     near_target_fraction: float = 0.0  # share of episodes whose target starts inside the stop zone (turn in place)
     near_radius_range: tuple[float, float] = (0.25, 0.45)  # metres, keep below stop_distance

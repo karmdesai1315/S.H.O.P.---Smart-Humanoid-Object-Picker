@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+import math
 
 import torch
 from isaaclab.managers import EventTermCfg, SceneEntityCfg

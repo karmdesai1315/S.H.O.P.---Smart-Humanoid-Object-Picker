@@ -13,8 +13,24 @@ from shop_affordance import APPROACH_Z, ReachabilityMap, build_stance_region, ya
 
 TARGET_SAMPLES = 2
 TARGET_SPREAD_M = 0.15
-SETTLE_SECONDS = 0.5
+SETTLE_SECONDS = 1.5
 APPROACH_STOP_M = 0.20
+# Stop this many grid rows (4.5 cm each) inside the stance area instead of on its outer edge.
+# On the edge the robot ends up ~0.57 m from the apple and the arm can't get over the shelf.
+# 2 rows puts it ~0.46 m away, about where the fixed-base pickup (and the training trace) was recorded.
+STOP_INSET_ROWS = 1
+# how long it must stand inside the stop area before it starts turning (kept short: it sways at the edge)
+ARRIVE_SECONDS = 0.5
+
+
+def inner_stop_mask(region, side):
+    """The stance area minus its outer rows (the side facing the middle of the aisle)."""
+    rows = np.flatnonzero(region.mask.any(axis=0))
+    k = min(STOP_INSET_ROWS, len(rows) - 1)
+    outer = rows[:k] if side > 0 else rows[len(rows) - k:]
+    stop = region.mask.copy()
+    stop[:, outer] = False
+    return stop, k
 
 
 def detection_xyz(camera_data, result, max_depth=6.0, env_id=0):
@@ -122,7 +138,7 @@ def run_fixed_base_pickup(env, pickup_factory, heading, args, simulation_app):
 
 def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simulation_app, detection_xyz,
                       *, grasp_height=0.0, approach_height=APPROACH_Z, grasp_retreat=0.0, approach_retreat=0.0,
-                      stance_lift_m=None, return_home=False):
+                      stance_lift_m=None, return_home=False, pickup_policy=None):
     """Acquire a stationary world target and let Stage 1 track it."""
     scene = env.unwrapped.scene
     camera = scene["head_camera"]
@@ -167,6 +183,7 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
     arrived = False
     facing = False  # False = walking to the approach spot, True = turning to face the object
     approach_time = 0.0
+    out_of_stance_time = 0.0
     step = 0
     last_detection_frame = -1
     print(f"[YOLO] Waiting for {args.target}.")
@@ -178,7 +195,10 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                     if pickup.lift_hold < 0.4:
                         raise RuntimeError("Floating-base pickup was not verified")
                     return
-            obs, _, dones, _ = env.step(policy(obs))
+            # walk, turn and settle with the walking policy, then hand the legs to the balance policy
+            # for the arm motion (and the walk back) once the robot has settled at the stance
+            active_policy = pickup_policy if (pickup_policy is not None and arrived) else policy
+            obs, _, dones, _ = env.step(active_policy(obs))
             step += 1
             if dones[0].item():
                 goal = None
@@ -288,7 +308,11 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                             print(f"[SHOP] Detected {args.target}. No feasible stance cells for this target.")
                             continue
                         approach = candidate.new_tensor(region.approach)
-                        command.set_stop_region(region.stop_mask, region.origin, region.resolution)
+                        # stop a couple of rows inside the reachable stance area, not on its outer edge
+                        # (on the edge the arm is at the end of its reach and the hand went under the shelf)
+                        stop_mask, inset = inner_stop_mask(region, side)
+                        approach[1] += side * inset * region.resolution
+                        command.set_stop_region(stop_mask, region.origin, region.resolution)
                         draw_stance_region(draw, region, floor_z)
                         print(f"[SHOP] Stance map: {np.count_nonzero(region.mask)} reachable floor cells. "
                               f"Stopping edge: {np.count_nonzero(region.stop_mask)} cells, "
@@ -315,17 +339,30 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                 xy_speed = robot.data.root_lin_vel_w[0, :2].norm().item()
                 at_spot = command.target_reached[0].item() and xy_speed < 0.08
                 approach_time = approach_time + dt if at_spot else 0.0
-                if approach_time >= SETTLE_SECONDS:
+                if step % 100 == 0:
+                    spot_dist = (approach - robot.data.root_pos_w[0, :2]).norm().item()
+                    print(f"[WALK] {spot_dist:.2f} m from the stop spot, in stop area={command.target_reached[0].item()}, "
+                          f"speed={xy_speed:.3f}")
+                if approach_time >= ARRIVE_SECONDS:
                     facing = True
+                    out_of_stance_time = 0.0
                     command.cfg.stop_distance = original_stop
+                    if region is not None:
+                        # The stopping edge is a single row of cells (one cell wide). Every small step while
+                        # turning left it and sent the robot back to walking, so it circled. While turning,
+                        # count the whole reachable stance area instead (the arm can reach from anywhere in it).
+                        command.set_stop_region(region.mask, region.origin, region.resolution)
                     command.set_target_xy([0], goal[:2], turn_only=region is not None)
                     print("[AISLE] In front of the shelf. Turning to face the object.")
 
             elif goal is not None and not arrived:
                 # Face the object using the original bearing. Recover the stance if turning drifts outside it.
                 in_stance = command.target_reached[0].item()
-                if region is not None and not in_stance:
+                # only give up on the turn if it has really left the stance area (not a one-step wobble)
+                out_of_stance_time = 0.0 if in_stance else out_of_stance_time + dt
+                if region is not None and out_of_stance_time >= SETTLE_SECONDS:
                     facing = False
+                    command.set_stop_region(stop_mask, region.origin, region.resolution)
                     approach_time = settled_time = 0.0
                     command.cfg.stop_distance = APPROACH_STOP_M
                     command.set_target_xy([0], approach)
@@ -337,15 +374,16 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                 if step % 50 == 0:
                     print(
                         f"[DEBUG] dist={distance:.2f} in_stance={in_stance}  "
-                        f"speed={xy_speed:.3f} (need < 0.05)  "
+                        f"speed={xy_speed:.3f} (need < 0.08)  "
                         f"yaw_err={math.degrees(yaw_error):.1f} deg (need < 15)  "
-                        f"yaw_rate={yaw_rate:.2f} (need < 0.3)"
+                        f"yaw_rate={yaw_rate:.2f} (need < 0.5)"
                     )
+                # a little looser than before: the policy sways while standing, which kept this from passing
                 settled = (
                     in_stance
-                    and xy_speed < 0.05
+                    and xy_speed < 0.08
                     and yaw_error < math.radians(15)
-                    and yaw_rate < 0.3
+                    and yaw_rate < 0.5
                 )
                 settled_time = settled_time + dt if settled else 0.0
                 if settled_time >= SETTLE_SECONDS:

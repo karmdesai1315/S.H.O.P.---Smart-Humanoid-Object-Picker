@@ -537,13 +537,21 @@ class G1LeftArmController:
             return self.joint_ids, cmd, self.phase
 
         goal, duration, next_phase = {
-            Phase.APPROACH: (self._approach_world, 3.0, Phase.REACH),
-            Phase.REACH: (self.grasp_target_w, 3.0, Phase.CLOSE),  # slow drop so the arm doesn't lag and swing
+            Phase.APPROACH: (self._approach_world, 5.0, Phase.REACH),
+            Phase.REACH: (self.grasp_target_w, 5.0, Phase.CLOSE),  # slow drop so the arm doesn't lag and swing
             Phase.LIFT: (self._lift_world, 3.5, Phase.DONE),  # slow lift, the fruit's weight makes fast lifts sway
         }[self.phase]
         u = min(1.0, self.elapsed / duration)
         blend = u * u * (3.0 - 2.0 * u)
         xyz = torch.lerp(self._phase_xyz_w, goal, blend)
+        if self.phase == Phase.APPROACH:
+            # go up first, then forward over the shelf. a straight line from the hip only cleared the
+            # shelf edge within a ~2 cm window of stance, which a walking robot can't hit reliably
+            uz = min(1.0, u / 0.5)
+            uxy = max(0.0, (u - 0.35) / 0.65)
+            xyz = xyz.clone()
+            xyz[..., 2:] = torch.lerp(self._phase_xyz_w[..., 2:], goal[..., 2:], uz * uz * (3.0 - 2.0 * uz))
+            xyz[..., :2] = torch.lerp(self._phase_xyz_w[..., :2], goal[..., :2], uxy * uxy * (3.0 - 2.0 * uxy))
         goal_quat = self._grasp_quat
         if self.phase == Phase.APPROACH:
             goal_quat = torch.lerp(self._start_grasp_quat, goal_quat, blend)

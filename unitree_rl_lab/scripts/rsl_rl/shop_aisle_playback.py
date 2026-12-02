@@ -21,6 +21,27 @@ APPROACH_STOP_M = 0.20
 STOP_INSET_ROWS = 1
 # how long it must stand inside the stop area before it starts turning (kept short: it sways at the edge)
 ARRIVE_SECONDS = 0.5
+# must face the shelf within this before the arm starts. 15 let it stop ~13 deg off, which swings the
+# left shoulder ~10 cm toward the shelf and sends the hand under it
+SETTLE_YAW_DEG = 8.0
+# Stand where the working fixed-base pickup stood (--diagnostic_stance 2.13 0.34 90 with the apple at x=2.0):
+# 13 cm along the aisle so the apple is in front of the LEFT shoulder, ~0.46 m back from the detected point,
+# facing straight at the shelf. Centred on the apple the left arm had to reach across the body.
+SIDE_OFFSET_M = 0.17
+STANDOFF_M = 0.50
+STOP_RADIUS_M = 0.05    # counts as "at the spot" within this distance
+FACE_RADIUS_M = 0.15    # while turning, only give up if it wanders further than this
+# The camera point is on the visible front/top of the apple. In sim it sits ~3.4 cm in front of and ~6 cm above
+# the point the working fixed-base grasp aims at, so shift it before handing it to the arm.
+APPLE_GRASP_SHIFT_Y = 0.034
+APPLE_GRASP_DROP_Z = 0.06
+
+
+def spot_mask(region, spot_xy, radius):
+    """Stance-grid cells within radius of one spot (always at least the nearest cell)."""
+    centers = region.origin + (np.indices(region.mask.shape).transpose(1, 2, 0) + 0.5) * region.resolution
+    dist = np.linalg.norm(centers - np.asarray(spot_xy), axis=-1)
+    return (dist <= radius) | (dist == dist.min())
 
 
 def inner_stop_mask(region, side):
@@ -307,11 +328,13 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                             samples.pop(0)
                             print(f"[SHOP] Detected {args.target}. No feasible stance cells for this target.")
                             continue
-                        approach = candidate.new_tensor(region.approach)
-                        # stop a couple of rows inside the reachable stance area, not on its outer edge
-                        # (on the edge the arm is at the end of its reach and the hand went under the shelf)
-                        stop_mask, inset = inner_stop_mask(region, side)
-                        approach[1] += side * inset * region.resolution
+                        # stand like the working fixed-base pickup: apple in front of the left shoulder, facing the shelf
+                        approach = candidate[:2].clone()
+                        approach[0] += side * SIDE_OFFSET_M
+                        approach[1] -= side * STANDOFF_M
+                        face_xy = approach.new_tensor((approach[0].item(), candidate[1].item()))
+                        stop_mask = spot_mask(region, approach.cpu().numpy(), STOP_RADIUS_M)
+                        face_mask = spot_mask(region, approach.cpu().numpy(), FACE_RADIUS_M)
                         command.set_stop_region(stop_mask, region.origin, region.resolution)
                         draw_stance_region(draw, region, floor_z)
                         print(f"[SHOP] Stance map: {np.count_nonzero(region.mask)} reachable floor cells. "
@@ -338,7 +361,7 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                 # Keep the original walk-then-face handoff and substitute the stance mask for arrival.
                 xy_speed = robot.data.root_lin_vel_w[0, :2].norm().item()
                 at_spot = command.target_reached[0].item() and xy_speed < 0.08
-                approach_time = approach_time + dt if at_spot else 0.0
+                approach_time = approach_time + dt if at_spot else max(0.0, approach_time - 0.5 * dt)
                 if step % 100 == 0:
                     spot_dist = (approach - robot.data.root_pos_w[0, :2]).norm().item()
                     print(f"[WALK] {spot_dist:.2f} m from the stop spot, in stop area={command.target_reached[0].item()}, "
@@ -351,8 +374,10 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                         # The stopping edge is a single row of cells (one cell wide). Every small step while
                         # turning left it and sent the robot back to walking, so it circled. While turning,
                         # count the whole reachable stance area instead (the arm can reach from anywhere in it).
-                        command.set_stop_region(region.mask, region.origin, region.resolution)
-                    command.set_target_xy([0], goal[:2], turn_only=region is not None)
+                        command.set_stop_region(face_mask, region.origin, region.resolution)
+                    # face straight at the shelf (not at the apple), like the fixed-base pickup
+                    face_target = face_xy if region is not None else goal[:2]
+                    command.set_target_xy([0], face_target, turn_only=region is not None)
                     print("[AISLE] In front of the shelf. Turning to face the object.")
 
             elif goal is not None and not arrived:
@@ -375,14 +400,14 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                     print(
                         f"[DEBUG] dist={distance:.2f} in_stance={in_stance}  "
                         f"speed={xy_speed:.3f} (need < 0.08)  "
-                        f"yaw_err={math.degrees(yaw_error):.1f} deg (need < 15)  "
+                        f"yaw_err={math.degrees(yaw_error):.1f} deg (need < {SETTLE_YAW_DEG:.0f})  "
                         f"yaw_rate={yaw_rate:.2f} (need < 0.5)"
                     )
                 # a little looser than before: the policy sways while standing, which kept this from passing
                 settled = (
                     in_stance
                     and xy_speed < 0.08
-                    and yaw_error < math.radians(15)
+                    and yaw_error < math.radians(SETTLE_YAW_DEG)
                     and yaw_rate < 0.5
                 )
                 settled_time = settled_time + dt if settled else 0.0
@@ -396,6 +421,11 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                         target = goal if nearby_xyz is None else nearby_xyz
                         dx, dy = (target[:2] - robot.data.root_pos_w[0, :2]).tolist()
                         heading = math.atan2(dy, dx)
+                        if region is not None:
+                            heading = side * math.pi / 2  # straight at the shelf, like the fixed-base pickup
+                        if args.target == "apple":
+                            # aim where the working fixed-base grasp aims, not at the visible surface point
+                            target = target + target.new_tensor((0.0, side * APPLE_GRASP_SHIFT_Y, -APPLE_GRASP_DROP_Z))
                         pickup.start(target, heading)
                     if args.target == "apple":
                         # Simulation diagnostic only. Navigation uses RGB-D exclusively.

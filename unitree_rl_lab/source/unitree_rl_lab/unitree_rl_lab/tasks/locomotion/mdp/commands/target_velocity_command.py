@@ -188,8 +188,13 @@ class TargetVelocityCommand(UniformVelocityCommand):
         bearing, yaw_error = self._target_heading(error_w, distance, yaw, env_ids, reset=reset)
         self.target_bearing_w[env_ids] = bearing
 
-        yaw_error = yaw_error.sign() * (yaw_error.abs() - self.cfg.yaw_deadband).clamp_min(0.0)
-        yaw_rate = self.cfg.yaw_gain * yaw_error
+        # turning on the spot (before a pickup) uses a smaller deadband and a stronger gain, so it finishes the
+        # turn instead of stopping ~13 deg short. Kept smooth (no minimum-speed switch), which made the hips twitch.
+        turning = self._turn_only[env_ids].float()
+        deadband = self.cfg.yaw_deadband + (self.cfg.turn_deadband - self.cfg.yaw_deadband) * turning
+        gain = self.cfg.yaw_gain + (self.cfg.turn_gain - self.cfg.yaw_gain) * turning
+        yaw_error = yaw_error.sign() * (yaw_error.abs() - deadband).clamp_min(0.0)
+        yaw_rate = gain * yaw_error
         self.vel_command_b[env_ids, 2] = yaw_rate.clamp(*self.cfg.ranges.ang_vel_z)
 
     def _update_command(self):
@@ -260,6 +265,9 @@ class TargetVelocityCommandCfg(UniformLevelVelocityCommandCfg):
     target_angle_range: tuple[float, float] = (-math.pi / 6, math.pi / 6)  # radians from reset heading
     yaw_gain: float | None = None  # Set to steer toward the target while walking forward.
     yaw_deadband: float = math.radians(5.0)
+    min_turn_rate: float = 0.0  # no longer used (kept so configs that set it still load)
+    turn_gain: float = 3.0  # (rad/s)/rad while turning on the spot before a pickup
+    turn_deadband: float = math.radians(2.0)
     min_bearing_distance: float = 0.02  # metres
     target_height: float = 0.0  # metres relative to env origin, for pose observation only
     target_orientation: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)  # world w,x,y,z

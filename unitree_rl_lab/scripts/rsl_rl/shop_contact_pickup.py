@@ -21,7 +21,7 @@ PALM_PRESS_S = 0.3
 
 # Keep the calibrated stance IK query used by the working 6e88fc2 playback.
 STANCE_PARAMETERS = dict(grasp_height=0.035, approach_height=0.020,
-                         grasp_retreat=0.045, approach_retreat=0.090)
+                         grasp_retreat=0.03, approach_retreat=0.090)
 STANCE_LIFT_M = 0.09
 
 
@@ -196,7 +196,7 @@ class FruitPickup:
 
         self.arm = ContactAwareArm(
             self.robot, env_id=env_id, config=ArmConfig(max_speed_rad_s=0.40, reach_tolerance_m=0.022, lift_m=0.06,
-                                         torso_radius_m=0.07, grasp_height_m=0.02, grasp_retreat_m=0.02,
+                                         torso_radius_m=0.07, grasp_height_m=0.02, grasp_retreat_m=0.03,
                                          approach_retreat_m=0.06, approach_height_m=0.14, grasp_pitch_rad=-0.3,
                                          lift_back_m=0.10, grasp_side_m=0.02,
                                          retract_after_lift=True, retract_m=0.10)
@@ -331,7 +331,8 @@ class FruitPickup:
         locked = [digit for digit, held in self.finger_locked.items() if held]
         palm_on_fruit = (self.palm_sensor is not None and self._filtered_force(self.palm_sensor) >= self.args.finger_force_n)
         # thumb + one finger (pinch), or palm + two fingers wrapped around the fruit (power grasp)
-        return (self.finger_locked["thumb"] and len(locked) >= 2) or (palm_on_fruit and len(locked) >= 2)
+        # thumb + two fingers, or palm + two fingers. thumb + one finger was a weak pinch that slipped on lift
+        return (self.finger_locked["thumb"] and len(locked) >= 3) or (palm_on_fruit and len(locked) >= 2)
 
     def step(self, dt):
         if self.start_height is None:
@@ -353,8 +354,17 @@ class FruitPickup:
                            f"force~{hand_force:.2f} N, TCP gap={distance_to_fruit:.3f} m")
             if self.verbose:
                 print(f"[CONTACT STOP] {self.arm.failure_reason}")
+        # only start closing once the PALM is on the fruit (or the hand is right at the grasp point).
+        # the thumb tip touching first used to start CLOSE with the palm still ~9 cm away -> weak pinch that slipped
+        palm_force = self._filtered_force(self.palm_sensor) if self.palm_sensor is not None else 0.0
+        grasp_gap = float((tcp - self.arm.grasp_target_w).norm().item())
+        at_grasp = grasp_gap < 0.025
         touching = (phase_before == self.Phase.REACH and close_to_fruit
-                    and hand_force >= self.args.reach_force_n)
+                    and (palm_force >= self.args.reach_force_n
+                         or (at_grasp and hand_force >= self.args.reach_force_n)
+                         # the hand has arrived at the grasp point: close now instead of pushing on
+                         # (on legs the extra push toppled the apple)
+                         or grasp_gap < 0.015))
         # keep pressing the palm down for PALM_PRESS_S after the first touch, so the fruit is pinned
         # before the fingers close (otherwise the fingers just roll it away)
         self.press_time = self.press_time + dt if touching else 0.0
@@ -418,9 +428,12 @@ class FruitPickup:
         q = self.arm.arm_q()
         near_limit = ((q - lower < 0.03) | (upper - q < 0.03)).sum().item()
         contact_peak = 0.0
+        top_link = "-"
         if self.arm_contact_ids:
             forces = self.contact_sensor.data.net_forces_w_history[self.env_id, :, self.arm_contact_ids]
             contact_peak = forces.norm(dim=-1).amax().item()
+            # which arm/hand part has the biggest contact force right now
+            top_link = self.contact_body_names[self.arm_contact_ids[int(forces.norm(dim=-1).amax(dim=0).argmax())]]
         yaw_error = math.remainder((self.command.hold_yaw_w[self.env_id] - self.command._root_yaw([self.env_id])[0]).item(), math.tau)
         clearance = getattr(self.arm, "safety_clearance_m", None)
         proximity = (f" torso_clearance~{clearance:.3f} m"
@@ -435,7 +448,7 @@ class FruitPickup:
         if self.verbose:
             print(
             f"[PICKUP DEBUG] {phase.value} pos={pos:.3f} m rot={math.degrees(rot):.1f} deg "
-            f"joints_near_limit={near_limit} arm_contact={contact_peak:.1f} N "
+            f"joints_near_limit={near_limit} arm_contact={contact_peak:.1f} N top_contact={top_link} "
             f"peak_drift={self.peak_drift.item():.3f} m yaw_error={math.degrees(yaw_error):+.1f} deg{proximity} "
             f"fingers={fingers} at_limit={at_limit} cmd_at_limit={cmd_limit}"
         )

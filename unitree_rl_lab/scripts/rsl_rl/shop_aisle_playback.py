@@ -35,6 +35,19 @@ FACE_RADIUS_M = 0.15    # while turning, only give up if it wanders further than
 # the point the working fixed-base grasp aims at, so shift it before handing it to the arm.
 APPLE_GRASP_SHIFT_Y = 0.034
 APPLE_GRASP_DROP_Z = 0.06
+# While carrying the apple back, turn and walk gently (a ~3 rad/s spin flings the apple out).
+# The legs ignore the turn-rate command and swing round to face wherever the target is,
+# so we move the target slowly instead.
+# Turn: stay in the same "hold" mode the legs used during the pickup (stand on the spot), and
+# swing the held heading round at CARRY_TURN_RATE with the target just in front of the robot.
+# A far-away target with no walking (what we did before) made it shuffle backwards and sway.
+# Walk: straight to the start point itself, the same way it walks to the shelf, so it slows down
+# and stops on its own near the end. (A target kept 0.5 m ahead didn't slow it down: it walked at
+# ~0.9 m/s, then ran ~1 m past the start when told to stop.)
+CARRY_TURN_RATE = 0.3       # rad/s, about 90 deg in 5 s
+CARRY_TURN_TARGET_M = 0.3   # m, target distance in front while turning
+HOME_STOP_M = 0.30          # counts as delivered within this distance of the start
+
 
 
 def spot_mask(region, spot_xy, radius):
@@ -169,6 +182,8 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
     dt = env.unwrapped.step_dt
     home = robot.data.root_pos_w[0, :2].clone()
     return_phase = None
+    carry_yaw = 0.0  # direction of the slowly turning target during the return turn
+    anchor_xy = None  # where the robot stands while it turns round
     return_settle = 0.0
     lost_time = 0.0
     origin = scene.env_origins[0].cpu().numpy()
@@ -249,28 +264,74 @@ def walk_to_detection(env, policy, model, target_class, pickup, urdf, args, simu
                         raise RuntimeError("Floating-base pickup failed before return")
                     command.clear_stop_region()
                     command.cfg.stop_distance = 0.20
-                    command.set_target_xy([0], home, turn_only=True)
+                    carry_yaw = command._root_yaw([0])[0].item()  # start from the way it faces now
+                    anchor_xy = robot.data.root_pos_w[0, :2].clone()
                     return_phase = "turn"
                     print("[SHOP] Lift and retract verified. Turning toward the start.")
-                held = pickup.has_payload()
+                root_xy = robot.data.root_pos_w[0, :2]
+                to_home = home - root_xy
+                home_dist = to_home.norm().item()
+                turn_left = 0.0
+                if return_phase == "turn":
+                    # stand still on the anchor in hold mode (as during the pickup) and swing the held
+                    # heading round slowly, with the target a short way in front in that direction
+                    home_yaw = math.atan2((home - anchor_xy)[1].item(), (home - anchor_xy)[0].item())
+                    turn_left = math.remainder(home_yaw - carry_yaw, math.tau)
+                    step_turn = CARRY_TURN_RATE * dt
+                    carry_yaw += max(-step_turn, min(step_turn, turn_left))
+                    ahead = anchor_xy.new_tensor((math.cos(carry_yaw), math.sin(carry_yaw)))
+                    command.target_pos_w[0] = anchor_xy + CARRY_TURN_TARGET_M * ahead
+                    command.hold_xy_w[0] = anchor_xy
+                    command.hold_yaw_w[0] = carry_yaw
+                    command.holding[0] = True
+                elif return_phase == "walk":
+                    # only switch to standing still once it has slowed down inside the stop zone by itself
+                    slow = robot.data.root_lin_vel_w[0, :2].norm().item() < 0.10
+                    return_settle = return_settle + dt if command.target_reached[0].item() and slow else 0.0
+                    if return_settle >= 0.5:
+                        command.hold_position([0])  # stand still on the spot, same hold mode as the pickup
+                        return_phase = "stop"
+                        return_settle = 0.0
+                        print(f"[SHOP] At the start ({home_dist:.2f} m away). Stopping.")
+                # while carrying, only check the apple is still at the hand. The pickup check also wants it
+                # 4.5 cm above where it sat on the shelf, but the hand bobs up and down while the robot
+                # turns and walks, so that failed with the apple still in the hand.
+                apple_gap = (pickup.fruit.data.root_pos_w[0] - pickup.arm.grasp_pose_w()[0]).norm().item()
+                held = apple_gap < 0.13
                 lost_time = 0.0 if held else lost_time + dt
-                if lost_time >= 0.15:
+                if lost_time >= 0.5:
+                    fruit = pickup.fruit.data.root_pos_w[0]
+                    center, _ = pickup.arm.grasp_pose_w()
+                    print(f"[RETURN] Lost the apple: {(fruit[2].item() - pickup.start_height) * 100:.1f} cm above its start, "
+                          f"{(fruit - center).norm().item() * 100:.1f} cm from the hand, "
+                          f"yaw_rate={robot.data.root_ang_vel_w[0, 2].item():+.2f} rad/s, "
+                          f"speed={robot.data.root_lin_vel_w[0, :2].norm().item():.2f}")
                     raise RuntimeError("Apple dropped during return")
                 speed = robot.data.root_lin_vel_w[0, :2].norm().item()
                 yaw_rate = robot.data.root_ang_vel_w[0, 2].abs().item()
-                stopped = speed < 0.05 and yaw_rate < 0.3
+                yaw_err = command.metrics["target_yaw_error"][0].item()
+                if step % 25 == 0:
+                    apple_up = pickup.fruit.data.root_pos_w[0, 2].item() - pickup.start_height
+                    moved = (root_xy - anchor_xy).norm().item()
+                    print(f"[RETURN] {return_phase}: {home_dist:.2f} m from start, moved {moved:.2f} m, "
+                          f"target still to turn {math.degrees(turn_left):+.0f} deg, "
+                          f"yaw_err={math.degrees(yaw_err):+.0f} deg, "
+                          f"yaw_rate={yaw_rate:.2f}, speed={speed:.2f}, apple {apple_up * 100:.1f} cm up, "
+                          f"{apple_gap * 100:.1f} cm from the hand, held={held}")
                 if return_phase == "turn":
-                    aligned = command.metrics["target_yaw_error"][0].abs().item() < math.radians(20)
-                    return_settle = return_settle + dt if stopped and aligned else 0.0
-                    if return_settle >= SETTLE_SECONDS:
-                        command.set_target_xy([0], home)
+                    # done once the target has finished turning and the robot faces it (no need to stand
+                    # perfectly still first, it sways a little with the apple held up)
+                    facing_home = abs(turn_left) < math.radians(1) and abs(yaw_err) < math.radians(8)
+                    return_settle = return_settle + dt if facing_home else 0.0
+                    if return_settle >= 0.5:
+                        command.set_target_xy([0], home)  # walk to the start itself, like walking to the shelf
                         return_phase = "walk"
                         return_settle = 0.0
-                else:
-                    arrived_home = command.target_reached[0].item()
-                    return_settle = return_settle + dt if stopped and arrived_home and held else 0.0
+                        print("[SHOP] Facing the start. Walking back.")
+                elif return_phase == "stop":
+                    return_settle = return_settle + dt if held and home_dist <= HOME_STOP_M else 0.0
                     if return_settle >= SETTLE_SECONDS:
-                        print("[SHOP] Delivered the apple to the start.")
+                        print(f"[SHOP] Delivered the apple to the start ({home_dist:.2f} m away).")
                         return
                 continue
 
